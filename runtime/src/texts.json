@@ -1,5 +1,6 @@
 {
   "en-US": {
+    "settings.cards.appearance.desc": "Theme, language, colors",
     "settings.about.webVersionNote": "Install a newer APK to update this app.",
     "settings.advanced.configFile.serverTitle": "Configuration file",
     "settings.integration.browser.masterSwitchDesc": "Use the Motrix extension in Firefox on this phone or in a browser on your computer. In the settings of the extension, add a server with the address ws://127.0.0.1:16801 and turn on Remote downloads for it. For a computer, first turn on access from other devices in the phone settings of this app. The address to use is shown there.",
@@ -26,6 +27,7 @@
     "operatorUnlock.help": "The password is in the Motrix app on the phone: Settings, then Phone."
   },
   "fa": {
+    "settings.cards.appearance.desc": "پوسته، زبان، رنگ‌ها",
     "settings.about.webVersionNote": "برای به‌روزرسانی، فایل APK جدیدتر را نصب کنید.",
     "settings.advanced.configFile.serverTitle": "فایل تنظیمات",
     "settings.connection.disconnectedBody": "ممکن است برخی اطلاعات با تأخیر نمایش داده شوند. اگر مشکل ادامه داشت، از Motrix خارج شوید و دوباره آن را باز کنید.",

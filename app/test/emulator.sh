@@ -9,6 +9,7 @@ image="system-images;android-$api;google_apis;x86_64"
 sdkmanager --install platform-tools emulator "$image" < <(yes) > /dev/null
 echo no | avdmanager create avd --force --name "motrix-$api" --package "$image" --device pixel_6 > /dev/null
 emulator -avd "motrix-$api" -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 > "/tmp/emulator-$api.log" 2>&1 &
-trap 'adb emu kill > /dev/null; wait' EXIT
+emulator=$!
+trap 'kill $emulator' EXIT
 timeout 300 adb wait-for-device shell 'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 1; done' || { tail -20 "/tmp/emulator-$api.log"; exit 1; }
-node "$(dirname "$0")/device.mjs" "$apk" $shots
+timeout 900 node "$(dirname "$0")/device.mjs" "$apk" $shots

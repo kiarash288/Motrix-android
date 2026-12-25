@@ -11,7 +11,7 @@ import path from 'node:path'
 const [apk, shots] = process.argv.slice(2)
 const APP = 'app.motrix.android'
 const FOLDER = '/sdcard/Download/Motrix'
-const adb = (...args) => execFileSync('adb', args, { encoding: 'utf8', maxBuffer: 1 << 28 })
+const adb = (...args) => execFileSync('adb', args, { encoding: 'utf8', maxBuffer: 1 << 28, timeout: 90_000 })
 const shell = (command) => adb('shell', command).trim()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const until = async (what, fn, ms = 60_000) => {
@@ -42,7 +42,7 @@ const button = (id) => (node) => node['resource-id'].endsWith(`/${id}`) && node.
 const shot = (name) => {
   if (!shots) return
   fs.mkdirSync(shots, { recursive: true })
-  fs.writeFileSync(path.join(shots, `${name}.png`), execFileSync('adb', ['exec-out', 'screencap', '-p'], { maxBuffer: 1 << 28 }))
+  fs.writeFileSync(path.join(shots, `${name}.png`), execFileSync('adb', ['exec-out', 'screencap', '-p'], { maxBuffer: 1 << 28, timeout: 30_000 }))
 }
 let failed = 0
 const step = async (name, run) => {

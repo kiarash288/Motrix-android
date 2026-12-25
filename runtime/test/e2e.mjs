@@ -3,7 +3,8 @@
 // usage: node e2e.mjs <x86_64|arm64-v8a> [androidfs binary]   after runtime/build.mjs
 // ROUTE=<gateway>,<address> tests port mapping with a router on that network.
 // CLOSE=1 also waits a minute for "Close Motrix after all downloads finish".
-// arm64-v8a on a PC needs qemu-user with binfmt and runs without the filter.
+// The other processor type needs qemu-user with binfmt and runs without the
+// filter and the torrent.
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import dgram from 'node:dgram'
@@ -13,13 +14,14 @@ import os from 'node:os'
 import path from 'node:path'
 
 const [abi, androidfs] = process.argv.slice(2)
+const emulated = abi !== { x64: 'x86_64', arm64: 'arm64-v8a' }[process.arch]
 const here = import.meta.dirname
 const built = path.resolve(here, '../../app/build/runtime')
 const native = (name) => path.join(built, 'jniLibs', abi, name)
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'motrix-e2e-'))
 const dir = (name) => { const p = path.join(work, name); fs.mkdirSync(p, { recursive: true }); return p }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const until = async (what, fn, ms = abi === 'x86_64' ? 30000 : 90000) => {
+const until = async (what, fn, ms = emulated ? 90000 : 30000) => {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(250)) {
     const value = await fn().catch(() => null)
     if (value) return value
@@ -84,7 +86,7 @@ const app = dir('app')
 execFileSync('unzip', ['-q', path.join(built, 'assets/runtime.zip'), '-d', app])
 const sqlite = abi === 'x86_64' ? 'linuxmusl-x64.node' : 'linuxmusl-arm64.node'
 fs.symlinkSync(native('libbettersqlite3.so'), path.join(app, 'node_modules/better-sqlite3/prebuilds', sqlite))
-const filter = abi === 'x86_64' ? ['python3', path.join(here, 'seccomp_exec.py')] : []
+const filter = emulated ? [] : ['python3', path.join(here, 'seccomp_exec.py')]
 const env = {
   HOME: dir('home'), PATH: dir('bin'), LANG: 'fa', NODE_ENV: 'production', UV_USE_IO_URING: '0',
   MOTRIX_DATA_DIR: dir('data'), MOTRIX_TEMP_DIR: dir('data/tmp'), MOTRIX_PLUGIN_DIR: path.join(work, 'data/plugins'),
@@ -215,7 +217,7 @@ try {
   check('proxy of the phone', JSON.stringify(await rpc('query', 'getSystemProxy')) === JSON.stringify(proxy))
   const update = await rpc('command', 'installBuiltinUpdate', { pluginId: 'motrix.url-resolver' }).catch((e) => e.message)
   check('built-in plugins can be updated', Boolean(update.networkError) || /builtin_entry_missing/.test(update), JSON.stringify(update))
-  if (abi === 'x86_64') await torrent()
+  if (!emulated) await torrent()
   const nat = await rpc('query', 'getNatStatus')
   check('port mapping reports its state', typeof nat?.state === 'string', nat?.state)
   if (gateway) {

@@ -26,6 +26,8 @@ node runtime/build.mjs          # کد Motrix را دریافت می‌کند، 
 | بقیهٔ `runtime/src/` | سازگار کردن Node.js و aria2 با اندروید، و اتصال صفحه به گوشی |
 | `runtime/test/` | آزمایش هسته روی لینوکس با شبیه‌سازی محدودیت‌های اندروید |
 | `app/` | برنامهٔ اندروید (Kotlin، بدون کتابخانهٔ جانبی) |
+| `app/test/` | آزمایش برنامه روی شبیه‌ساز اندروید |
+| `.github/workflows/android.yml` | ساخت و آزمایش خودکار در GitHub با هر Pull Request |
 
 ## مجوزها
 
