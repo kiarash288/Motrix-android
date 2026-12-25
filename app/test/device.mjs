@@ -59,7 +59,10 @@ const step = async (name, run) => {
   } catch (error) {
     failed++
     console.log(`FAIL ${name}: ${error.message}`)
-    try { shot(`failed-${name.replace(/\W+/g, '-')}`) } catch {}
+    try {
+      shot(`failed-${name.replace(/\W+/g, '-')}`)
+      console.log(`     on the screen: ${words(screen())}`)
+    } catch {}
     return false
   }
 }
@@ -193,7 +196,6 @@ const running = await step('first start', async () => {
   return `${filter === '0' ? 'without' : 'with'} the system call filter, ${page ? await page.run(() => `${document.documentElement.lang} ${innerWidth}x${innerHeight}`) : 'no page'}`
 })
 if (!running) {
-  console.log(`on the screen: ${words(screen())}`)
   showLogs()
   process.exit(1)
 }
@@ -309,12 +311,18 @@ await step('yt-dlp and FFmpeg install and save a video with its sound', async ()
 await step('quit from the notification', async () => {
   expect(programs() >= 2, `only ${programs()} programs were running`)
   shell('cmd statusbar expand-notifications')
-  const quit = await until('the button', () => {
+  await sleep(1_500)
+  const quit = await until('the button', async () => {
     const nodes = screen()
     const found = nodes.find((node) => /^(quit|خروج)$/i.test(node.text))
-    if (!found) nodes.filter(button('expand_button')).forEach(tap)
-    return found
-  }, 30_000)
+    if (found) return found
+    // The arrow belongs to the text that follows it. Below other notifications, the text may be out of sight.
+    const text = nodes.findIndex((node) => /^(No active downloads|دانلود فعالی نیست)$/.test(node.text))
+    const arrow = nodes.slice(0, Math.max(text, 0)).findLast(button('expand_button'))
+    if (arrow) tap(arrow)
+    else shell('input swipe 500 1500 500 900 300')
+    await sleep(1_500)
+  }, 60_000)
   shot('quit')
   tap(quit)
   await until('all programs end', () => programs() === 0, 20_000)

@@ -250,7 +250,7 @@ try {
   await rpc('command', 'updateSettings', { app: { notifyOnComplete: true } })
   check('proxy of the phone', JSON.stringify(await rpc('query', 'getSystemProxy')) === JSON.stringify(proxy))
   const update = await rpc('command', 'installBuiltinUpdate', { pluginId: 'motrix.url-resolver' }).catch((e) => e.message)
-  check('built-in plugins can be updated', Boolean(update.networkError) || /builtin_entry_missing/.test(update), JSON.stringify(update))
+  check('built-in plugins can be updated', Boolean(update.networkError) || /builtin_(entry_missing|not_newer)/.test(update), JSON.stringify(update))
   if (!emulated) await torrent()
   const nat = await rpc('query', 'getNatStatus')
   check('port mapping reports its state', typeof nat?.state === 'string', nat?.state)

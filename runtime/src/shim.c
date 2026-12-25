@@ -1,5 +1,5 @@
 /*
- * Preloaded into every musl program of the app. It bridges two differences
+ * Preloaded into every musl program of the app. It bridges three differences
  * between Android and the Linux systems those programs were built for.
  *
  * 1. System calls. Android puts every app process behind a seccomp filter that raises SIGSYS
@@ -11,6 +11,9 @@
  * 2. Name resolution. Android has no /etc/resolv.conf, so musl cannot find a
  * DNS server. getaddrinfo asks the forwarder that the app runs on loopback, at
  * the address in MOTRIX_ANDROID_DNS.
+ *
+ * 3. Android's own programs, such as the `uname` that yt-dlp runs. They have
+ * another C library and must not get this file through LD_PRELOAD.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -26,6 +29,7 @@
 #include <string.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -85,6 +89,24 @@ int sigprocmask(int how, const sigset_t *restrict set,
                 sigset_t *restrict old) {
   static sigmask_fn next;
   return set_mask("sigprocmask", &next, how, set, old);
+}
+
+/* ── Android's own programs ──────────────────────────────────────────────── */
+
+/* Runs between vfork and exec, so it leaves no trace in memory but the stack. */
+int execve(const char *path, char *const argv[], char *const envp[]) {
+  int foreign = !strncmp(path, "/system/", 8) || !strncmp(path, "/bin/", 5);
+  size_t count = 0, kept = 0;
+  while (envp && envp[count]) count++;
+  char *clean[count + 1];
+  for (size_t i = 0; i < count; i++)
+    if (!foreign || strncmp(envp[i], "LD_PRELOAD=", 11)) clean[kept++] = envp[i];
+  clean[kept] = NULL;
+  return syscall(SYS_execve, path, argv, clean);
+}
+
+int execv(const char *path, char *const argv[]) {
+  return execve(path, argv, environ);
 }
 
 /* ── Name resolution ─────────────────────────────────────────────────────── */
