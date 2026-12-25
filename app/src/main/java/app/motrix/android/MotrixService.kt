@@ -53,6 +53,7 @@ class MotrixService : Service() {
     @Volatile private var process: Process? = null
     @Volatile private var events: Socket? = null
     private var stats: JSONObject? = null
+    private var idleSince = SystemClock.elapsedRealtime()
     /** Progress of "Close Motrix after all downloads finish". */
     private var closing: JSONObject? = null
     private var askingToQuit = false
@@ -114,7 +115,7 @@ class MotrixService : Service() {
     /** Asks first when downloads are running, unless the user turned that off. */
     private fun requestQuit() {
         val ready = state as? State.Ready
-        if (ready == null || askingToQuit || activeTasks() == 0) return quit()
+        if (ready == null || askingToQuit || busyTasks() == 0) return quit()
         work.execute {
             val ask = runCatching {
                 (ready.api.query("getSettings") as JSONObject).getJSONObject("app").getBoolean("warnBeforeQuit")
@@ -271,6 +272,7 @@ class MotrixService : Service() {
         main.post {
             stats = next
             updateLocks()
+            closeWhenIdle()
             val wait = lastStatus + STATUS_INTERVAL - SystemClock.elapsedRealtime()
             if (statusPending) return@post
             statusPending = true
@@ -288,9 +290,20 @@ class MotrixService : Service() {
 
     private fun activeTasks() = stats?.optInt("activeTasks") ?: 0
 
+    /** Also counts work after the last byte, such as joining a video with its sound. */
+    private fun busyTasks() = stats?.optInt("busyTasks", activeTasks()) ?: 0
+
     private fun closingSoon() = closing?.optString("phase") in setOf("countdown", "preparing")
 
-    private fun updateLocks() = if (activeTasks() > 0 || closingSoon()) holdLocks() else releaseLocks()
+    private fun updateLocks() = if (busyTasks() > 0 || closingSoon()) holdLocks() else releaseLocks()
+
+    /** Motrix does not stay in the background for nothing. Runs at least every ten seconds. */
+    private fun closeWhenIdle() {
+        val idle = busyTasks() == 0 && !MainActivity.visible && prefs.closeWhenIdle && !prefs.lanAccess
+        val now = SystemClock.elapsedRealtime()
+        if (!idle) idleSince = now
+        else if (now - idleSince > IDLE_TIME) quit()
+    }
 
     private fun showStatus() {
         statusPending = false
@@ -341,6 +354,7 @@ class MotrixService : Service() {
     /** A browser extension or another program asks to connect. The page shows this itself while it is open. */
     private fun onPairRequest(request: JSONObject) {
         if (MainActivity.visible) return
+        main.post { idleSince = SystemClock.elapsedRealtime() }
         val answer = JSONObject().put("kind", request.getString("kind"))
         val builder = Notification.Builder(this, MotrixApp.CHANNEL_PAIRING)
             .setSmallIcon(R.drawable.ic_notification)
@@ -399,7 +413,7 @@ class MotrixService : Service() {
     private fun statusNotification(): Notification {
         val current = stats
         val active = activeTasks()
-        val waiting = current?.optInt("waitingTasks") ?: 0
+        val waiting = current?.optInt("queuedTasks") ?: 0
         val builder = Notification.Builder(this, MotrixApp.CHANNEL_STATUS)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(getColor(R.color.accent))
@@ -411,7 +425,7 @@ class MotrixService : Service() {
         val quitAction = action(ACTION_QUIT, getString(R.string.quit))
         val stayAction = action(ACTION_KEEP_OPEN, getString(R.string.cancel))
         if (askingToQuit) {
-            return builder.setContentTitle(texts.get("quit.confirm.message_other", JSONObject().put("count", active)))
+            return builder.setContentTitle(texts.get("quit.confirm.message_other", JSONObject().put("count", busyTasks())))
                 .setContentText(texts.get("quit.confirm.detail"))
                 .addAction(quitAction).addAction(stayAction).build()
         }
@@ -439,6 +453,9 @@ class MotrixService : Service() {
         private const val NOTICE_ID = 2
         private const val STATUS_INTERVAL = 2_000L
         private const val PAIRING_TIME = 10 * 60_000L
+
+        /** app/test/device.mjs does not wait for minutes. */
+        private val IDLE_TIME = if (BuildConfig.DEBUG) 30_000L else 5 * 60_000L
         private const val FIRST_PORT = 18700
         private const val EXTRA_KEY = "key"
         private const val EXTRA_VALUE = "value"

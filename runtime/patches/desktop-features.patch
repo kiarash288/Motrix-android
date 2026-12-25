@@ -17,6 +17,24 @@ index 01184bc..b4db834 100644
      [Commands.GetPluginOperations]: async (owner: OperationPrincipal) =>
        service.state(owner),
      [Commands.PreparePluginOperation]: async (
+diff --git a/src/core/plugin/operations/operation-service.ts b/src/core/plugin/operations/operation-service.ts
+index 0b1e204..842c230 100644
+--- a/src/core/plugin/operations/operation-service.ts
++++ b/src/core/plugin/operations/operation-service.ts
+@@ -111,6 +111,13 @@ export class OperationService {
+     }
+   }
+ 
++  /** Jobs that have not ended, which a phone has to stay awake for. */
++  activeCount(): number {
++    return [...this.jobs.values()].filter(
++      (job) => !isOperationTerminal(job.view.status)
++    ).length
++  }
++
+   catalog(): OperationDescriptor[] {
+     return this.deps.registry.list().flatMap((item) => {
+       const plugin = this.deps.registry.get(item.id)
 diff --git a/src/renderer/components/add-task/media-draft-panel.tsx b/src/renderer/components/add-task/media-draft-panel.tsx
 index 3808b9e..06b3aa3 100644
 --- a/src/renderer/components/add-task/media-draft-panel.tsx
@@ -486,10 +504,10 @@ index 949d2d9..64d2686 100644
      : rejected('authority-mismatch')
  }
 diff --git a/src/server/index.ts b/src/server/index.ts
-index 82e6f52..31999ff 100644
+index 82e6f52..110b695 100644
 --- a/src/server/index.ts
 +++ b/src/server/index.ts
-@@ -126,6 +126,15 @@ import type { AppSettings } from '@shared/types/settings'
+@@ -126,6 +126,16 @@ import type { AppSettings } from '@shared/types/settings'
  import { type DownloadTask, TaskKind } from '@shared/types/task'
  import pino from 'pino'
  import packageJson from '../../package.json' with { type: 'json' }
@@ -499,13 +517,14 @@ index 82e6f52..31999ff 100644
 +  createAndroidBuiltinUpdates,
 +  createAndroidCompletion,
 +  createAndroidNat,
++  createAndroidWork,
 +  createAndroidYtdlp,
 +  forwardAndroidNotifications,
 +} from './android-features'
  import { ServerUpdateService } from './app-update-service'
  import {
    bootstrapBridgeForServer,
-@@ -617,6 +626,7 @@ async function main() {
+@@ -617,6 +627,7 @@ async function main() {
      security: pluginSecurity,
      pluginsDir,
      builtinDir,
@@ -513,7 +532,27 @@ index 82e6f52..31999ff 100644
      stateStore: pluginStateStore,
      hostVersion: appVersion,
      hostLanguage,
-@@ -1286,7 +1296,43 @@ async function main() {
+@@ -1086,6 +1097,10 @@ async function main() {
+     recordSamples: (tasks) => taskInspectorActivityRuntime.recordSamples(tasks),
+   })
+ 
++  const androidWork = createAndroidWork(eventBus, {
++    getTasks: () => taskManager.getAll(),
++    getOperations: () => pluginRuntime.operations.activeCount(),
++  })
+   const pollingScheduler = new PollingScheduler(
+     rpcClient,
+     eventBus,
+@@ -1095,7 +1110,7 @@ async function main() {
+       // A stopped scheduler may still finish an RPC that was already in
+       // flight. Ignore that late sample once shutdown owns the final flush.
+       if (acceptingTransferStats) transferStats.record(stats)
+-      eventBus.emit(Events.StatsUpdated, stats)
++      eventBus.emit(Events.StatsUpdated, { ...stats, ...androidWork() })
+     },
+     handlePolledTasks
+   )
+@@ -1286,7 +1301,43 @@ async function main() {
      segmentAria2: mediaRuntime.segmentAria2,
      tmpRoot: mediaRuntime.tmpRoot,
    })
@@ -557,7 +596,7 @@ index 82e6f52..31999ff 100644
      getMediaSettings: () => ({
        ...settingsManager.getMedia(),
        ytdlpBinaryPath: '',
-@@ -1474,7 +1520,10 @@ async function main() {
+@@ -1474,7 +1525,10 @@ async function main() {
      log: getLogger('magnet-selection-timeout'),
    })
    shutdownActions.drainMagnet = async () => {
@@ -568,7 +607,7 @@ index 82e6f52..31999ff 100644
        selections.stopAndDrain(),
        pageTransfers.coordinator.stopAndDrain(),
        selectionTimeout.stopAndDrain(),
-@@ -1569,8 +1618,22 @@ async function main() {
+@@ -1569,8 +1623,22 @@ async function main() {
          : undefined,
      remoteExtensionConfig,
      torrentBodyLimitBytes,
@@ -593,7 +632,7 @@ index 82e6f52..31999ff 100644
      bridgeCommandHandlers: bridgeManager.bridgeCommandHandlers,
      bridgeQueryHandlers: bridgeManager.bridgeQueryHandlers,
      eventBus,
-@@ -1744,6 +1807,7 @@ async function main() {
+@@ -1744,6 +1812,7 @@ async function main() {
      if (settingsManager.getApp().checkForUpdatesOnLaunch) {
        runShellAsyncWork('automatic update check', () => updateService.check())
      }
@@ -601,7 +640,7 @@ index 82e6f52..31999ff 100644
      runShellAsyncWork('tracker manager init', async () => {
        try {
          await trackerManager.init()
-@@ -2342,6 +2406,7 @@ async function main() {
+@@ -2342,6 +2411,7 @@ async function main() {
        startupExitCode = 1
      }
    )

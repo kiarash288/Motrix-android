@@ -2,6 +2,7 @@
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
     <PreferenceCategory android:title="@string/group_background">
         <SwitchPreference android:key="start_on_boot" android:defaultValue="false" android:title="@string/boot_title" android:summary="@string/boot_summary" />
+        <SwitchPreference android:key="close_when_idle" android:defaultValue="true" android:title="@string/idle_title" android:summary="@string/idle_summary" />
         <Preference android:key="battery" android:title="@string/battery_title" />
     </PreferenceCategory>
     <PreferenceCategory android:title="@string/group_network">

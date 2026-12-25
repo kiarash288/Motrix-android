@@ -42,6 +42,7 @@ class MainActivity : Activity() {
     private var web: WebView? = null
     private var api: Api? = null
     private var pageReady = false
+    private var launched = false
     private val incoming = ArrayDeque<Incoming>()
     private var fileCallback: ValueCallback<Array<Uri>>? = null
 
@@ -64,8 +65,10 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         visible = true
+        // Motrix may have closed itself in the background.
+        if (launched && MotrixService.state is MotrixService.State.Stopped) MotrixService.send(this)
         // Android may have ended the page to free memory; see onRenderProcessGone.
-        if (web == null) api?.let(::load)
+        else if (web == null) api?.let(::load)
     }
 
     override fun onStop() {
@@ -139,6 +142,7 @@ class MainActivity : Activity() {
     }
 
     private fun launch() {
+        launched = true
         MotrixService.send(this)
         MotrixService.observe(observer)
     }
@@ -152,8 +156,16 @@ class MainActivity : Activity() {
                 load(state.api)
             }
             is MotrixService.State.Starting -> hideWeb(getString(R.string.status_starting))
-            // The service has not started yet, or the user chose "Quit" in the notification.
-            is MotrixService.State.Stopped -> if (api == null) hideWeb(getString(R.string.status_starting)) else finishAndRemoveTask()
+            is MotrixService.State.Stopped -> when {
+                // The service has not started yet.
+                api == null -> hideWeb(getString(R.string.status_starting))
+                // The user chose "Quit" in the notification.
+                visible -> finishAndRemoveTask()
+                else -> {
+                    closeWeb()
+                    hideWeb(getString(R.string.status_starting))
+                }
+            }
             is MotrixService.State.Failed -> hideWeb(getString(R.string.status_failed) + "\n\n" + state.log.takeLast(3_000))
         }
     }
@@ -163,6 +175,15 @@ class MainActivity : Activity() {
         status.visibility = View.VISIBLE
         web?.visibility = View.INVISIBLE
         api = null
+        pageReady = false
+    }
+
+    private fun closeWeb() {
+        web?.let {
+            root.removeView(it)
+            it.destroy()
+        }
+        web = null
         pageReady = false
     }
 
@@ -213,10 +234,7 @@ class MainActivity : Activity() {
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                root.removeView(view)
-                view.destroy()
-                web = null
-                pageReady = false
+                closeWeb()
                 if (visible) api?.let(::load)
                 return true
             }

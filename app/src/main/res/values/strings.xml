@@ -33,6 +33,8 @@
     <string name="group_background">Background</string>
     <string name="boot_title">Start when the phone starts</string>
     <string name="boot_summary">Continues your downloads after a restart</string>
+    <string name="idle_title">Close when idle</string>
+    <string name="idle_summary">A few minutes after you leave the app, if nothing is downloading</string>
     <string name="battery_title">Battery limits</string>
     <string name="battery_summary">Android may stop long downloads. Tap to allow Motrix to keep running.</string>
     <string name="battery_ok">Motrix may keep running in the background</string>

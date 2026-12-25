@@ -32,6 +32,8 @@
     <string name="group_background">پس‌زمینه</string>
     <string name="boot_title">اجرا هنگام روشن شدن گوشی</string>
     <string name="boot_summary">پس از راه‌اندازی دوباره، دانلودها ادامه پیدا می‌کنند</string>
+    <string name="idle_title">بستن خودکار هنگام بیکاری</string>
+    <string name="idle_summary">چند دقیقه پس از بیرون رفتن از برنامه، اگر دانلودی در جریان نباشد</string>
     <string name="battery_title">محدودیت باتری</string>
     <string name="battery_summary">اندروید ممکن است دانلودهای طولانی را متوقف کند. برای اجازهٔ کار در پس‌زمینه لمس کنید.</string>
     <string name="battery_ok">Motrix اجازهٔ کار در پس‌زمینه را دارد</string>

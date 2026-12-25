@@ -25,7 +25,11 @@ import {
   NotificationKinds,
 } from '@shared/types/notification'
 import type { SystemProxyResult } from '@shared/types/system-proxy'
-import { type DownloadTask, TaskStatus } from '@shared/types/task'
+import {
+  type DownloadTask,
+  TaskStatus,
+  TransitionPhase,
+} from '@shared/types/task'
 import { z } from 'zod'
 import { NatCommandHandlers } from '../main/ipc/nat-commands'
 import { createYtdlpInstallation } from '../main/media/ytdlp-installation'
@@ -86,6 +90,51 @@ export function forwardAndroidNotifications(
         : notifyOnError
     eventBus.emit(Events.AndroidNotification, { ...notification, show })
   })
+}
+
+const WORKING = new Set([
+  TaskStatus.Queued,
+  TaskStatus.FetchingMetadata,
+  TaskStatus.Downloading,
+  TaskStatus.Finalizing,
+  TaskStatus.Seeding,
+])
+const INSTALL_ENDED = new Set(['idle', 'installed', 'failed', 'cancelled'])
+
+/**
+ * Counts what the phone has to stay awake for. That is more than the active
+ * downloads of the engine: joining a video with its sound, moving files,
+ * plugin jobs and installing a tool take time too.
+ */
+export function createAndroidWork(
+  eventBus: EventBus,
+  deps: { getTasks: () => DownloadTask[]; getOperations: () => number }
+) {
+  const installing = new Set<string>()
+  for (const event of [
+    Events.YtdlpInstallStatusChanged,
+    Events.FfmpegInstallStatusChanged,
+  ]) {
+    eventBus.on(event, (status) => {
+      const { phase } = status as { phase: string }
+      if (INSTALL_ENDED.has(phase)) installing.delete(event)
+      else installing.add(event)
+    })
+  }
+  return () => {
+    const tasks = deps.getTasks()
+    const working = tasks.filter(
+      (task) =>
+        WORKING.has(task.status) ||
+        task.storageOperation ||
+        task.transitionPhase !== TransitionPhase.Idle
+    )
+    return {
+      busyTasks: working.length + deps.getOperations() + installing.size,
+      queuedTasks: tasks.filter((task) => task.status === TaskStatus.Queued)
+        .length,
+    }
+  }
 }
 
 /** Closes Motrix, not the phone, after all downloads finish. */

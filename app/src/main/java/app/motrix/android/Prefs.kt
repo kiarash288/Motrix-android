@@ -11,6 +11,7 @@ class Prefs(context: Context) {
     val store: SharedPreferences = PreferenceManager.getDefaultSharedPreferences(context)
 
     val startOnBoot get() = store.getBoolean(START_ON_BOOT, false)
+    val closeWhenIdle get() = store.getBoolean("close_when_idle", true)
     val lanAccess get() = store.getBoolean(LAN_ACCESS, false)
 
     var noticeAccepted: Boolean
