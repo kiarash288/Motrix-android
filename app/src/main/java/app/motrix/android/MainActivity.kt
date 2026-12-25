@@ -111,6 +111,22 @@ class MainActivity : Activity() {
     }
 
     private fun begin() {
+        val webView = WebView.getCurrentWebViewPackage()
+        val version = webView?.versionName?.substringBefore('.')?.toIntOrNull()
+        if (webView == null || version == null || version >= MIN_WEBVIEW) return askForStorage()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.old_webview_title)
+            .setMessage(getString(R.string.old_webview, webView.applicationInfo?.loadLabel(packageManager), version, MIN_WEBVIEW))
+            .setCancelable(false)
+            .setPositiveButton(R.string.update) { _, _ ->
+                openExternal(Uri.parse("https://play.google.com/store/apps/details?id=${webView.packageName}"))
+                finish()
+            }
+            .setNegativeButton(R.string.continue_anyway) { _, _ -> askForStorage() }
+            .show()
+    }
+
+    private fun askForStorage() {
         if (Runtime.hasStorageAccess(this) || prefs.store.getBoolean("storage_asked", false)) launch()
         else requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE, Manifest.permission.READ_EXTERNAL_STORAGE), REQUEST_STORAGE)
     }
@@ -173,6 +189,7 @@ class MainActivity : Activity() {
 
     @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
     private fun createWeb(): WebView = WebView(this).apply {
+        if (BuildConfig.DEBUG) WebView.setWebContentsDebuggingEnabled(true) // for app/test/device.mjs
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.allowFileAccess = false
@@ -420,5 +437,8 @@ class MainActivity : Activity() {
         private const val REQUEST_STORAGE = 1
         private const val REQUEST_FILE = 2
         private const val MAX_TORRENT = 30 shl 20
+
+        /** The oldest browser that Motrix's interface is built for (Vite 8, Tailwind CSS 4). */
+        private const val MIN_WEBVIEW = 111
     }
 }

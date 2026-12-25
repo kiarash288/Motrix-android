@@ -35,6 +35,7 @@ class PhoneSettingsActivity : Activity() {
 @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
 class PhoneSettings : PreferenceFragment(), SharedPreferences.OnSharedPreferenceChangeListener {
     private lateinit var prefs: Prefs
+    private val observer: (MotrixService.State) -> Unit = { activity?.runOnUiThread { if (isResumed) refresh() } }
 
     private fun preference(key: String): Preference = findPreference(key)
 
@@ -51,11 +52,13 @@ class PhoneSettings : PreferenceFragment(), SharedPreferences.OnSharedPreference
     override fun onResume() {
         super.onResume()
         prefs.store.registerOnSharedPreferenceChangeListener(this)
+        MotrixService.observe(observer)
         refresh()
     }
 
     override fun onPause() {
         prefs.store.unregisterOnSharedPreferenceChangeListener(this)
+        MotrixService.forget(observer)
         super.onPause()
     }
 

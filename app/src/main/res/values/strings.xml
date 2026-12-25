@@ -15,6 +15,10 @@
     <string name="quit">Quit</string>
     <string name="cancel">Cancel</string>
     <string name="closing">Motrix closes soon</string>
+    <string name="old_webview_title">This phone\'s web view is too old</string>
+    <string name="old_webview">Motrix shows its pages with the app “%1$s”. This phone has version %2$d of it, and Motrix needs %3$d or newer. Update it, then open Motrix again.</string>
+    <string name="update">Update</string>
+    <string name="continue_anyway">Continue anyway</string>
     <string name="retry">Try again</string>
     <string name="no_app">No app on this phone can open this.</string>
     <string name="open_file">Open file</string>

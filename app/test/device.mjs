@@ -1,0 +1,316 @@
+// Installs the debug build on an emulator (or a spare phone) and uses it the way a person does.
+//   node app/test/device.mjs <debug apk> [screenshot folder]
+// Needs Node.js 22, adb, one connected device without Motrix, and internet access.
+import { execFileSync } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+
+const [apk, shots] = process.argv.slice(2)
+const APP = 'app.motrix.android'
+const FOLDER = '/sdcard/Download/Motrix'
+const adb = (...args) => execFileSync('adb', args, { encoding: 'utf8', maxBuffer: 1 << 28 })
+const shell = (command) => adb('shell', command).trim()
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const until = async (what, fn, ms = 60_000) => {
+  let problem = ''
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(500)) {
+    try {
+      const value = await fn()
+      if (value) return value
+    } catch (error) {
+      problem = ` (${error.message.split('\n')[0]})`
+    }
+  }
+  throw new Error(`timed out: ${what}${problem}`)
+}
+const expect = (ok, detail) => { if (!ok) throw new Error(detail) }
+
+// ── Screen ──────────────────────────────────────────────────────────────────
+const unescape = (text) => text.replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(n)).replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+/** Everything on the screen that Android can describe, except the page itself. */
+const screen = () =>
+  [...adb('exec-out', 'uiautomator', 'dump', '/dev/tty').matchAll(/<node ([^>]*)>/g)].map(([, node]) =>
+    Object.fromEntries([...node.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, key, value]) => [key, unescape(value)])))
+const tap = ({ bounds }) => {
+  const [left, top, right, bottom] = bounds.match(/\d+/g).map(Number)
+  shell(`input tap ${(left + right) >> 1} ${(top + bottom) >> 1}`)
+}
+const button = (id) => (node) => node['resource-id'].endsWith(`/${id}`) && node.enabled === 'true'
+const shot = (name) => {
+  if (!shots) return
+  fs.mkdirSync(shots, { recursive: true })
+  fs.writeFileSync(path.join(shots, `${name}.png`), execFileSync('adb', ['exec-out', 'screencap', '-p'], { maxBuffer: 1 << 28 }))
+}
+let failed = 0
+const step = async (name, run) => {
+  const started = Date.now()
+  try {
+    const detail = await run()
+    console.log(`ok   ${name} ${detail ?? ''} [${((Date.now() - started) / 1000).toFixed(1)} s]`)
+    return true
+  } catch (error) {
+    failed++
+    console.log(`FAIL ${name}: ${error.message}`)
+    try { shot(`failed-${name.replace(/\W+/g, '-')}`) } catch {}
+    return false
+  }
+}
+
+// ── The page inside the app, over the debugging port of the WebView ─────────
+class Page {
+  static async open() {
+    const port = adb('forward', 'tcp:0', `localabstract:webview_devtools_remote_${shell(`pidof ${APP}`)}`).trim()
+    const list = await (await fetch(`http://127.0.0.1:${port}/json`)).json()
+    const page = new Page()
+    page.socket = new WebSocket(list.find((target) => target.type === 'page').webSocketDebuggerUrl)
+    page.waiting = new Map()
+    page.socket.onmessage = ({ data }) => {
+      const { id, result, error } = JSON.parse(data)
+      const { resolve, reject } = page.waiting.get(id) ?? {}
+      if (error) reject?.(new Error(error.message))
+      else resolve?.(result)
+      page.waiting.delete(id)
+    }
+    await new Promise((resolve, reject) => { page.socket.onopen = resolve; page.socket.onerror = () => reject(new Error('no connection to the page')) })
+    return page
+  }
+  id = 0
+  send(method, params) {
+    return new Promise((resolve, reject) => {
+      this.waiting.set(++this.id, { resolve, reject })
+      this.socket.send(JSON.stringify({ id: this.id, method, params }))
+      setTimeout(() => reject(new Error(`the page did not answer: ${method}`)), 30_000).unref()
+    })
+  }
+  async run(fn, ...args) {
+    const expression = `(${fn})(...${JSON.stringify(args)})`
+    const { result, exceptionDetails } = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text)
+    return result.value
+  }
+  until(what, fn, ...args) {
+    return until(what, () => this.run(fn, ...args), 30_000)
+  }
+}
+
+// ── Files for the phone to download from this computer ──────────────────────
+const body = randomBytes(6 * 1024 * 1024)
+const sha256 = (data) => createHash('sha256').update(data).digest('hex')
+const server = http.createServer(async (req, res) => {
+  const slow = req.url.includes('slow')
+  const range = !slow && /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '')
+  const from = range ? Number(range[1]) : 0
+  const part = body.subarray(from, range?.[2] ? Number(range[2]) + 1 : undefined)
+  res.writeHead(range ? 206 : 200, {
+    'content-type': 'application/octet-stream', 'content-length': part.length, ...(!slow && { 'accept-ranges': 'bytes' }),
+    ...(range && { 'content-range': `bytes ${from}-${from + part.length - 1}/${body.length}` }),
+  })
+  if (req.method === 'HEAD') return res.end()
+  if (!slow) return res.end(part)
+  // About 15 seconds.
+  for (let i = 0; i < part.length && !res.destroyed; i += 1 << 17) {
+    res.write(part.subarray(i, i + (1 << 17)))
+    await sleep(300)
+  }
+  res.end()
+})
+await new Promise((r) => server.listen(0, '127.0.0.1', r))
+const web = `http://127.0.0.1:${server.address().port}`
+adb('reverse', `tcp:${server.address().port}`, `tcp:${server.address().port}`)
+
+// ── Steps ───────────────────────────────────────────────────────────────────
+const sdk = Number(shell('getprop ro.build.version.sdk'))
+const webView = /Current WebView package.*?\((?:[\w.]+), ([\d.]+)\)/.exec(shell('dumpsys webviewupdate'))?.[1] ?? '?'
+const modern = Number.parseInt(webView) >= 111
+console.log(`Android ${shell('getprop ro.build.version.release')} (API ${sdk}), WebView ${webView}, ${shell('getprop ro.product.cpu.abi')}, SELinux ${shell('getenforce')}`)
+if (shell(`pm list packages ${APP}`)) throw new Error('Motrix is already installed on this device. Remove it first.')
+
+let page
+let token
+const rpc = async (kind, name, ...args) => {
+  const response = await fetch(`http://127.0.0.1:${rpc.port}/rpc/${kind}/${encodeURIComponent(`${kind}:${name}`)}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ args }),
+  })
+  const text = await response.text()
+  expect(response.ok, `${name}: ${response.status} ${text}`)
+  return text ? JSON.parse(text) : null
+}
+const share = (text) => shell(`am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT '${text}' -n ${APP}/.MainActivity`)
+const finished = (name, ms) => until(`${name} is downloaded`, async () => {
+  const task = (await rpc('query', 'listTasks')).find((t) => JSON.stringify(t).includes(name))
+  expect(task?.status !== 'error', `${task?.errorCode} ${task?.errorMessage}`)
+  return task?.status === 'completed' && task
+}, ms)
+const field = (text) => [...document.querySelectorAll('textarea, input')].some((e) => e.value.includes(text))
+const noDialog = () => ![...document.querySelectorAll('[role=dialog], [role=alertdialog]')].some((e) => e.getClientRects().length)
+const back = () => shell('input keyevent KEYCODE_BACK')
+
+await step('install', () => {
+  const answer = adb('install', apk).trim().split('\n').pop()
+  if (sdk >= 33) shell(`cmd locale set-app-locales ${APP} --locales fa-IR`)
+  return answer
+})
+await step('first start', async () => {
+  adb('logcat', '-c')
+  shell(`am start -W -n ${APP}/.MainActivity`)
+  const seen = new Set()
+  await until('the page', async () => {
+    const nodes = screen()
+    // The notice, an old WebView, and what Android itself asks on this version.
+    const next = nodes.find(button('aerr_wait')) ?? nodes.find(button('permission_allow_all_button')) ?? nodes.find(button('permission_allow_button')) ??
+      nodes.find(button('continue_button')) ?? (nodes.some((node) => /web view|نمایشگر وب/.test(node.text)) ? nodes.find(button('button2')) : nodes.find(button('button1')))
+    if (next) {
+      const text = nodes.filter((node) => node.text).map((node) => node.text).join(' | ')
+      if (!seen.has(text)) shot(`start-${seen.size + 1}`)
+      seen.add(text)
+      tap(next)
+      return false
+    }
+    const store = adb('exec-out', 'run-as', APP, 'cat', `shared_prefs/${APP}_preferences.xml`)
+    token = /name="token">([^<]+)</.exec(store)?.[1]
+    rpc.port ??= token && adb('forward', 'tcp:0', 'tcp:18700').trim()
+    const health = await (await fetch(`http://127.0.0.1:${rpc.port}/healthz`)).json()
+    if (health.engine?.state !== 'ready') return false
+    if (!modern) return true
+    page ??= await Page.open()
+    return page.run(() => Boolean(window.MotrixAndroid && document.querySelector('[data-slot="sidebar-wrapper"]')))
+  }, 180_000)
+  for (const text of seen) console.log(`     asked: ${text.slice(0, 400)}`)
+  shot('dashboard')
+  return page ? await page.run(() => `${document.documentElement.lang} ${innerWidth}x${innerHeight}`) : ''
+})
+if (!token) {
+  console.log(adb('logcat', '-d', '-t', '400'))
+  process.exit(1)
+}
+
+await step('downloads go to the shared Download folder', async () => {
+  if (page) {
+    share(`Look at this: ${web}/sample.bin`)
+    await page.until('the form', field, `${web}/sample.bin`)
+    shot('new-download')
+    await page.run(() => [...document.querySelectorAll('[data-slot="add-task-form-footer"] button')].pop().click())
+  } else {
+    await rpc('command', 'createTask', { type: 'http', uris: [`${web}/sample.bin`], saveDir: '/storage/emulated/0/Download/Motrix' })
+  }
+  const task = await finished('sample.bin')
+  expect(shell(`sha256sum ${FOLDER}/sample.bin`).startsWith(sha256(body)), 'the file is damaged')
+  return task.finalPath
+})
+await step('notification of a finished download', async () => {
+  const posted = await until('notification', () => /channel=done[\s\S]{0,4000}/.exec(shell(`dumpsys notification --noredact`))?.[0])
+  shell('cmd statusbar expand-notifications')
+  await sleep(2_000)
+  shot('notification')
+  shell('cmd statusbar collapse')
+  return /android\.title=[^\n]*/.exec(posted)?.[0]
+})
+await step('a secure download by name', async () => {
+  const url = 'https://raw.githubusercontent.com/agalwood/Motrix/v2.7.2/package.json'
+  await rpc('command', 'createTask', { type: 'http', uris: [url], saveDir: '/storage/emulated/0/Download/Motrix' })
+  await finished('package.json')
+  expect(JSON.parse(shell(`cat ${FOLDER}/package.json`)).version === '2.7.2', 'wrong file')
+})
+if (page) {
+  await step('magnet link from another app, and the back key', async () => {
+    const magnet = `magnet:?xt=urn:btih:${'a'.repeat(40)}`
+    shell(`am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d '${magnet}'`)
+    await page.until('the form', field, magnet)
+    back()
+    await page.until('the form closes', noDialog)
+  })
+  await step('torrent file from another app', async () => {
+    const torrent = `d8:announce18:http://t.test/annc4:infod6:lengthi5e4:name9:hello.txt12:piece lengthi16384e6:pieces20:${'x'.repeat(20)}ee`
+    const file = path.join(os.tmpdir(), 'hello.torrent')
+    fs.writeFileSync(file, torrent)
+    adb('push', file, '/sdcard/Download/hello.torrent')
+    shell(`am start -W -a android.intent.action.VIEW -t application/x-bittorrent -d file:///sdcard/Download/hello.torrent -n ${APP}/.MainActivity`)
+    await page.until('the file list', () => [...document.querySelectorAll('[role=dialog]')].some((e) => e.innerText.includes('hello.txt')))
+    shot('torrent')
+    back()
+    await page.until('the question', () => document.querySelector('[role=alertdialog]'))
+    await page.run(() => [...document.querySelectorAll('[role=alertdialog] button')].pop().click())
+    await page.until('the form closes', noDialog)
+  })
+  await step('dark theme of the phone', async () => {
+    await page.run(() => window.motrixAndroid.receive('navigate', { path: '/downloads/all' }))
+    shell('cmd uimode night yes')
+    await page.until('the dark theme', () => document.documentElement.classList.contains('dark'))
+    await sleep(1_000)
+    shot('downloads-dark')
+    shell('cmd uimode night no')
+    await page.until('the light theme', () => !document.documentElement.classList.contains('dark'))
+    shot('downloads')
+  })
+  await step('phone settings', async () => {
+    await page.run(() => window.motrixAndroid.receive('navigate', { path: '/settings' }))
+    await page.until('the card', () => document.querySelector('[data-android-card]'))
+    shot('settings')
+    await page.run(() => document.querySelector('[data-android-card]').click())
+    const lan = await until('the screen', () => screen().find((node) => /other devices|دستگاه‌های دیگر/.test(node.text)))
+    shot('phone-settings')
+    tap(lan)
+    // Ports 18700 (490C) and 16801 (41A1) open to the network after the restart.
+    const sockets = () => shell('cat /proc/net/tcp /proc/net/tcp6')
+    await until('access from other devices', () => /\b0+:490C .* 0A /.test(sockets()) && /\b0+:41A1 .* 0A /.test(sockets()))
+    shot('phone-settings-lan')
+    const address = await until('the address', () => /http:\/\/[\d.]+:18700/.exec(screen().map((node) => node.text).join('\n'))?.[0])
+    tap(lan)
+    await until('no access', () => /0100007F:490C .* 0A /.test(sockets()) && !/\b0+:(490C|41A1) .* 0A /.test(sockets()))
+    back()
+    page = await until('the page', async () => {
+      const next = await Page.open()
+      return (await next.run(() => Boolean(document.querySelector('[data-slot="sidebar-wrapper"]')))) && next
+    })
+    return address
+  })
+}
+await step('downloads continue in the background', async () => {
+  await rpc('command', 'createTask', { type: 'http', uris: [`${web}/slow.bin`], saveDir: '/storage/emulated/0/Download/Motrix' })
+  shell('input keyevent KEYCODE_HOME')
+  await until('wake lock', () => /motrix:downloads/.test(shell('dumpsys power')), 10_000)
+  shell('cmd statusbar expand-notifications')
+  await sleep(2_500)
+  shot('speed')
+  shell('cmd statusbar collapse')
+  await finished('slow.bin')
+  await until('the phone may sleep again', () => !/PARTIAL_WAKE_LOCK\s+'motrix:downloads'/.test(shell('dumpsys power')), 10_000)
+})
+await step('yt-dlp and FFmpeg install and run', async () => {
+  const states = []
+  for (const [command, query] of [['installYtdlp', 'getYtdlpDetection'], ['installFfmpeg', 'getFfmpegDetection']]) {
+    await rpc('command', command)
+    states.push(await until(command, async () => {
+      const found = await rpc('query', query)
+      return found.version && `${command.slice(7)} ${found.version}`
+    }, 120_000))
+  }
+  return states.join(', ')
+})
+await step('quit from the notification', async () => {
+  const processes = () => shell('ps -A -o ARGS').split('\n').filter((line) => /libnode\.so|libaria2c\.so/.test(line)).length
+  expect(processes() >= 2, `only ${processes()} programs were running`)
+  shell('cmd statusbar expand-notifications')
+  const quit = await until('the button', () => {
+    const nodes = screen()
+    const found = nodes.find((node) => /^(quit|خروج)$/i.test(node.text))
+    if (!found) nodes.filter(button('expand_button')).forEach(tap)
+    return found
+  }, 30_000)
+  shot('quit')
+  tap(quit)
+  await until('all programs end', () => processes() === 0, 20_000)
+  shell('cmd statusbar collapse')
+})
+
+const crashes = adb('logcat', '-d', '-b', 'crash').split('\n').filter((line) => line.includes(APP))
+await step('no crashes', () => expect(crashes.length === 0, crashes.join('\n')))
+if (failed) {
+  console.log(adb('exec-out', 'run-as', APP, 'tail', '-n', '80', 'files/server.log'))
+  console.log(adb('logcat', '-d', '-t', '600', 'Motrix:V', 'MotrixDns:V', 'AndroidRuntime:E', 'chromium:W', 'ActivityManager:W', 'audit:W', '*:S'))
+}
+server.close()
+process.exit(failed ? 1 : 0)

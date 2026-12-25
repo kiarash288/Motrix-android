@@ -14,6 +14,10 @@
     <string name="quit">خروج</string>
     <string name="cancel">لغو</string>
     <string name="closing">Motrix به‌زودی بسته می‌شود</string>
+    <string name="old_webview_title">نمایشگر وب گوشی قدیمی است</string>
+    <string name="old_webview">Motrix صفحه‌هایش را با برنامهٔ «%1$s» نشان می‌دهد. نسخهٔ %2$d آن روی این گوشی است، ولی Motrix نسخهٔ %3$d یا جدیدتر می‌خواهد. آن را به‌روز کنید و دوباره Motrix را باز کنید.</string>
+    <string name="update">به‌روزرسانی</string>
+    <string name="continue_anyway">ادامه با همین نسخه</string>
     <string name="retry">تلاش دوباره</string>
     <string name="no_app">برنامه‌ای برای باز کردن آن روی این گوشی نیست.</string>
     <string name="open_file">باز کردن فایل</string>
