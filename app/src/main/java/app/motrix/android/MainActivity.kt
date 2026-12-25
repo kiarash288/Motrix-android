@@ -326,10 +326,15 @@ class MainActivity : Activity() {
         fun isDark() = isDark(resources.configuration)
 
         @JavascriptInterface
-        fun openFile(path: String) = Files.open(this@MainActivity, path)
+        fun openFile(path: String) = report(Files.open(this@MainActivity, path))
 
         @JavascriptInterface
-        fun openFolder(path: String) = Files.openFolder(this@MainActivity, path)
+        fun openFolder(path: String) = report(Files.openFolder(this@MainActivity, path))
+
+        private fun report(result: String): String {
+            if (result == "noapp") runOnUiThread { Toast.makeText(this@MainActivity, R.string.no_app, Toast.LENGTH_LONG).show() }
+            return result
+        }
 
         @JavascriptInterface
         fun openExternal(url: String) = runOnUiThread { openExternal(Uri.parse(url)) }
@@ -375,11 +380,10 @@ class MainActivity : Activity() {
 
         @Suppress("DEPRECATION")
         @JavascriptInterface
-        fun setBars(red: Int, green: Int, blue: Int, dark: Boolean) = runOnUiThread {
-            val color = Color.rgb(red, green, blue)
-            window.statusBarColor = color
-            window.navigationBarColor = color
-            root.setBackgroundColor(color)
+        fun setBars(top: Int, bottom: Int, dark: Boolean) = runOnUiThread {
+            window.statusBarColor = Color.BLACK or top
+            window.navigationBarColor = Color.BLACK or bottom
+            root.setBackgroundColor(Color.BLACK or bottom)
             window.decorView.systemUiVisibility =
                 if (dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         }

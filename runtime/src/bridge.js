@@ -30,9 +30,10 @@
     if (name === OPEN || name === REVEAL) {
       const { args } = JSON.parse(init.body)
       const path = await taskPath(args[0].taskId)
-      const result = name === OPEN ? native.openFile(path) : native.openFolder(path)
-      if (name === REVEAL) return json({ targetExists: result !== 'missing' })
-      return result === 'ok' ? json({ ok: true }) : json({ error: result }, 500)
+      // The app itself says so when nothing on the phone can open the file.
+      const missing = (name === OPEN ? native.openFile(path) : native.openFolder(path)) === 'missing'
+      if (name === REVEAL) return json({ targetExists: !missing })
+      return missing ? json({ error: 'missing' }, 500) : json({ ok: true })
     }
     const response = await webFetch(input, init)
     if (/\/rpc\/auth\/status$/.test(url) && response.ok) {
@@ -181,22 +182,33 @@
     }, true)
     grid.append(card)
   }
+  // The page is a translucent gradient over the colour of the body. The status
+  // bar continues its first colour, the navigation bar its last.
+  const canvas = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
+  const blend = (...colors) => {
+    for (const color of colors) {
+      canvas.fillStyle = 'transparent'
+      canvas.fillStyle = color
+      canvas.fillRect(0, 0, 1, 1)
+    }
+    const [r, g, b] = canvas.getImageData(0, 0, 1, 1).data
+    return (r << 16) | (g << 8) | b
+  }
   let bars = ''
   const reportBars = () => {
     const wrapper = document.querySelector('[data-slot="sidebar-wrapper"]')
     if (!wrapper) return
-    const style = getComputedStyle(wrapper)
-    const dark = document.documentElement.classList.contains('dark')
-    const canvas = document.createElement('canvas').getContext('2d')
-    canvas.fillStyle = dark ? '#18181b' : '#f4f4f5'
-    canvas.fillStyle = style.backgroundColor
-    canvas.fillRect(0, 0, 1, 1)
-    const [r, g, b, alpha] = canvas.getImageData(0, 0, 1, 1).data
-    if (alpha < 255) return
-    const next = `${r},${g},${b},${dark}`
-    if (next === bars) return
-    bars = next
-    native.setBars(r, g, b, dark)
+    const { backgroundColor, backgroundImage } = getComputedStyle(wrapper)
+    const layers = [getComputedStyle(document.body).backgroundColor, backgroundColor]
+    const stops = backgroundImage.match(/(?:rgba?|hsla?|oklab|oklch|color)\([^()]*\)/g) ?? []
+    const next = [
+      blend(...layers, stops[0] ?? 'transparent'),
+      blend(...layers, stops.at(-1) ?? 'transparent'),
+      document.documentElement.classList.contains('dark'),
+    ]
+    if (String(next) === bars) return
+    bars = String(next)
+    native.setBars(...next)
   }
   let scheduled = false
   const refresh = () => {

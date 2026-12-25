@@ -1,0 +1,134 @@
+// Opens the web interface in a phone-sized Chromium with a stand-in for the
+// `MotrixAndroid` object of MainActivity.kt, and checks bridge.js.
+// Started by e2e.mjs with UI=1. usage: node ui.mjs <origin> <token> <download url>
+import { createRequire } from 'node:module'
+import fs from 'node:fs'
+
+const { chromium } = createRequire(import.meta.url)('playwright')
+const [origin, token, download] = process.argv.slice(2)
+const shots = process.env.SHOTS
+const check = (name, ok, detail = '') => {
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ui: ${name} ${detail}`)
+  if (!ok) process.exitCode = 1
+}
+const browser = await chromium.launch()
+const context = await browser.newContext({
+  viewport: { width: 392, height: 800 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, locale: 'fa-IR', colorScheme: 'light',
+})
+await context.addInitScript(() => {
+  const calls = (window.calls = [])
+  const record = (name, answer) => (...args) => (calls.push([name, ...args]), answer)
+  window.MotrixAndroid = {
+    ready: record('ready'), notReady: record('notReady'), isDark: () => false,
+    openFile: record('openFile', 'ok'), openFolder: record('openFolder', 'ok'), openExternal: record('openExternal'),
+    readClipboard: () => 'https://clip.test/a.zip', writeClipboard: record('writeClipboard'), saveFile: record('saveFile'),
+    phoneCard: () => JSON.stringify({ title: 'تنظیمات گوشی', description: 'پس‌زمینه، شروع خودکار' }),
+    openPhoneSettings: record('openPhoneSettings'), setBars: record('setBars'),
+  }
+})
+const page = await context.newPage()
+page.setDefaultTimeout(10_000)
+const problems = []
+page.on('pageerror', (e) => problems.push(e.message))
+page.on('console', (m) => m.type() === 'error' && problems.push(m.text()))
+const shot = async (name) => { if (shots) { fs.mkdirSync(shots, { recursive: true }); await page.waitForTimeout(500); await page.screenshot({ path: `${shots}/${name}.png` }) } }
+const calls = (name) => page.evaluate((n) => window.calls.filter((c) => c[0] === n), name)
+const send = (type, payload) => page.evaluate(([t, p]) => window.motrixAndroid.receive(t, p), [type, payload])
+const back = () => page.evaluate(() => window.motrixAndroid.back())
+const step = async (name, run) => {
+  try {
+    check(name, true, (await run()) ?? '')
+  } catch (error) {
+    check(name, false, error.message.split('\n').slice(0, 4).join(' | '))
+    await shot(`failed-${name.replaceAll(' ', '-')}`)
+  }
+}
+const expect = (ok, detail) => { if (!ok) throw new Error(detail) }
+const dialog = page.locator('[role=dialog]:visible')
+
+const signIn = await context.request.post(`${origin}/rpc/auth/login`, { headers: { origin }, data: { token } })
+expect(signIn.ok(), 'sign-in failed')
+await step('starts and reports ready', async () => {
+  await page.goto(`${origin}/`)
+  await page.waitForFunction(() => window.calls.some((c) => c[0] === 'ready'))
+  await page.waitForFunction(() => window.calls.some((c) => c[0] === 'setBars'))
+  await shot('dashboard')
+  return (await calls('setBars')).at(-1).slice(1, 3).map((c) => `#${c.toString(16).padStart(6, '0')}`).join(' ')
+})
+await step('shared link fills the new download form', async () => {
+  await send('links', { text: download })
+  await dialog.waitFor()
+  await page.waitForFunction((u) => [...document.querySelectorAll('textarea,input')].some((e) => e.value.includes(u)), download)
+  await shot('new-download')
+})
+await step('back closes the form first', async () => {
+  expect(await back(), 'not handled')
+  await dialog.waitFor({ state: 'hidden' })
+})
+await step('several links and a magnet link', async () => {
+  await send('links', { text: `${download}\n${download}?2` })
+  await page.waitForFunction((u) => [...document.querySelectorAll('textarea,input')].some((e) => e.value.includes(`${u}\n${u}?2`)), download)
+  await back()
+  await dialog.waitFor({ state: 'hidden' })
+  await send('links', { text: `magnet:?xt=urn:btih:${'a'.repeat(40)}` })
+  await page.waitForFunction(() => [...document.querySelectorAll('textarea,input')].some((e) => e.value.startsWith('magnet:?')))
+  await back()
+  await dialog.waitFor({ state: 'hidden' })
+})
+await step('torrent file opens the torrent form', async () => {
+  const torrent = `d8:announce18:http://t.test/annc4:infod6:lengthi5e4:name9:hello.txt12:piece lengthi16384e6:pieces20:${'x'.repeat(20)}ee`
+  await send('torrent', { name: 'hello.torrent', base64: Buffer.from(torrent).toString('base64') })
+  await dialog.waitFor()
+  await page.getByText('hello.txt').first().waitFor()
+  await shot('torrent')
+  // Motrix asks before it throws away a chosen torrent.
+  await back()
+  await page.getByRole('button', { name: 'کنار گذاشتن' }).click()
+  await dialog.first().waitFor({ state: 'hidden' })
+})
+await step('notification opens a page', async () => {
+  await send('navigate', { path: '/downloads/completed' })
+  await page.waitForURL(/#\/downloads\/completed/)
+  await page.getByText('sample.bin').first().waitFor()
+  await shot('completed')
+})
+await step('open file reaches the phone', async () => {
+  const id = await page.evaluate(async () => {
+    const r = await fetch('/rpc/query/query%3AlistTasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"args":[]}' })
+    return (await r.json()).find((t) => t.status === 'completed').id
+  })
+  await send('navigate', { path: `/downloads/all?task=${id}` })
+  await page.getByRole('button', { name: /باز کردن فایل/ }).first().click()
+  await page.waitForFunction(() => window.calls.some((c) => c[0] === 'openFile'))
+  await shot('details')
+  return (await calls('openFile'))[0][1].split('/').pop()
+})
+await step('back returns to the dashboard, then leaves', async () => {
+  for (let i = 0; i < 4 && !/#\/$/.test(page.url()); i++) { await back(); await page.waitForTimeout(400) }
+  expect(/#\/$/.test(page.url()), page.url())
+  expect((await back()) === false, 'back was used on the dashboard')
+})
+await step('phone card in settings', async () => {
+  await send('navigate', { path: '/settings' })
+  await page.locator('[data-android-card]').waitFor()
+  await page.locator('[data-android-card]').scrollIntoViewIfNeeded()
+  await shot('settings')
+  await page.locator('[data-android-card]').click()
+  expect((await calls('openPhoneSettings')).length === 1 && /settings/.test(page.url()), page.url())
+})
+await step('follows the dark theme of the phone', async () => {
+  await send('theme', { dark: true })
+  await page.waitForFunction(() => document.documentElement.classList.contains('dark'))
+  await page.waitForFunction(() => window.calls.filter((c) => c[0] === 'setBars').at(-1)?.[3] === true)
+  await send('navigate', { path: '/' })
+  await shot('dashboard-dark')
+})
+await step('clipboard and external links', async () => {
+  expect((await page.evaluate(() => navigator.clipboard.readText())) === 'https://clip.test/a.zip', 'read')
+  await page.evaluate(() => { window.open('https://motrix.app/') })
+  expect((await calls('openExternal')).length === 1, 'external')
+})
+// The plugin list comes from the internet, which a test machine may not have.
+const real = problems.filter((p) => !/registry|Failed to load resource|dl\.motrix\.app/i.test(p))
+check('no script errors', real.length === 0, real.slice(0, 5).join(' | ').slice(0, 600))
+await browser.close()

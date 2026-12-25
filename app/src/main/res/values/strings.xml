@@ -13,6 +13,7 @@
     <string name="resume_all">Resume all</string>
     <string name="quit">Quit</string>
     <string name="retry">Try again</string>
+    <string name="no_app">No app on this phone can open this.</string>
     <string name="open_file">Open file</string>
     <string name="storage_denied">Without storage access, downloads go to the app\'s own folder and are deleted with the app.</string>
     <string name="no_link">There is no download link in this text.</string>

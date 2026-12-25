@@ -114,6 +114,49 @@ const rpc = async (kind, name, ...args) => {
   if (!res.ok) throw new Error(`${name}: ${res.status} ${text}`)
   return text ? JSON.parse(text) : null
 }
+
+// A small swarm on this computer: a tracker, and the same engine as the seeder.
+const torrent = async () => {
+  const bencode = (v) => Buffer.isBuffer(v) ? Buffer.concat([Buffer.from(`${v.length}:`), v])
+    : typeof v === 'string' ? bencode(Buffer.from(v))
+    : typeof v === 'number' ? Buffer.from(`i${v}e`)
+    : Buffer.concat([Buffer.from('d'), ...Object.keys(v).sort().flatMap((k) => [bencode(k), bencode(v[k])]), Buffer.from('e')])
+  const seedPort = 18095
+  const peer = Buffer.from([127, 0, 0, 1, seedPort >> 8, seedPort & 255])
+  const tracker = http.createServer((_, res) => res.end(bencode({ interval: 60, peers: peer })))
+  await new Promise((r) => tracker.listen(0, '127.0.0.1', r))
+  const size = 256 * 1024
+  const pieces = []
+  for (let i = 0; i < body.length; i += size) pieces.push(createHash('sha1').update(body.subarray(i, i + size)).digest())
+  const meta = bencode({
+    announce: `http://127.0.0.1:${tracker.address().port}/announce`,
+    info: { length: body.length, name: 'sample-torrent.bin', 'piece length': size, pieces: Buffer.concat(pieces) },
+  })
+  const seed = dir('seed')
+  fs.writeFileSync(path.join(seed, 'sample-torrent.bin'), body)
+  fs.writeFileSync(path.join(work, 'sample.torrent'), meta)
+  const seeder = spawn(native('libaria2c.so'), [
+    `--dir=${seed}`, `--listen-port=${seedPort}`, '--check-integrity=true', '--seed-ratio=0.0', '--enable-dht=false',
+    '--no-conf=true', path.join(work, 'sample.torrent'),
+  ], { stdio: 'ignore' })
+  try {
+    const before = new Set((await rpc('query', 'listTasks')).map((t) => t.id))
+    const made = await rpc('command', 'createTask', {
+      type: 'bt', payload: { kind: 'torrent-base64', base64: meta.toString('base64') }, saveDir, selectedFiles: [0],
+    })
+    if (process.env.VERBOSE) console.log(JSON.stringify(made).slice(0, 600))
+    const file = path.join(saveDir, 'sample-torrent.bin')
+    await until('torrent', async () => {
+      const task = (await rpc('query', 'listTasks')).find((t) => !before.has(t.id))
+      if (process.env.VERBOSE) console.log(task?.status, task?.errorMessage ?? '')
+      return fs.existsSync(file) && fs.readFileSync(file).equals(body)
+    })
+    check('torrent finishes', true)
+  } finally {
+    seeder.kill()
+    tracker.close()
+  }
+}
 try {
   const started = Date.now()
   const health = await until('server', async () => {
@@ -140,6 +183,12 @@ try {
   await rpc('command', 'updateSettings', { engine: { dnsMode: 'engine' }, app: { checkForUpdatesOnLaunch: false } })
   const after = await rpc('query', 'getSettings')
   check('settings from the app are kept', after.engine.dnsMode === 'engine' && after.app.language === before.app.language && Number.isInteger(after.engine.listenPort) && typeof after.nat?.enabled === 'boolean')
+  if (abi === 'x86_64') await torrent()
+  if (process.env.UI) {
+    // The page inside the app: node ui.mjs with a stand-in for the phone.
+    const ui = spawn(process.execPath, [path.join(here, 'ui.mjs'), origin, token, url], { stdio: 'inherit' })
+    check('interface', (await new Promise((r) => ui.on('exit', r))) === 0)
+  }
   check('no temporary files stay', fs.readdirSync(saveDir).every((f) => /^sample/.test(f)), fs.readdirSync(saveDir).join(' '))
 } catch (error) {
   check('run', false, error.message)

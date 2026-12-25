@@ -12,6 +12,7 @@
     <string name="resume_all">ادامهٔ همه</string>
     <string name="quit">خروج</string>
     <string name="retry">تلاش دوباره</string>
+    <string name="no_app">برنامه‌ای برای باز کردن آن روی این گوشی نیست.</string>
     <string name="open_file">باز کردن فایل</string>
     <string name="storage_denied">بدون اجازهٔ حافظه، دانلودها در پوشهٔ خود برنامه ذخیره می‌شوند و با حذف برنامه پاک می‌شوند.</string>
     <string name="no_link">در این متن لینک دانلودی نیست.</string>
