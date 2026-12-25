@@ -34,18 +34,19 @@ class PortMapper {
             return true
         }
         val found = router ?: discover(phone)?.also { router = it } ?: return false
-        val accepted = ports.filter { port ->
-            soap(
-                found, "AddPortMapping",
-                "NewRemoteHost" to "", "NewExternalPort" to port.number, "NewProtocol" to port.protocol,
-                "NewInternalPort" to port.number, "NewInternalClient" to phone.hostAddress!!, "NewEnabled" to 1,
-                "NewPortMappingDescription" to "Motrix", "NewLeaseDuration" to LEASE_SECONDS,
-            )
-        }
+        // Some routers only know mappings without an end.
+        val accepted = ports.filter { add(found, phone, it, LEASE_SECONDS) || add(found, phone, it, 0) }
         mapped = accepted
         if (accepted.isEmpty()) router = null
         return accepted.size == ports.size
     }
+
+    private fun add(router: Router, phone: Inet4Address, port: Port, seconds: Int) = soap(
+        router, "AddPortMapping",
+        "NewRemoteHost" to "", "NewExternalPort" to port.number, "NewProtocol" to port.protocol,
+        "NewInternalPort" to port.number, "NewInternalClient" to phone.hostAddress!!, "NewEnabled" to 1,
+        "NewPortMappingDescription" to "Motrix", "NewLeaseDuration" to seconds,
+    )
 
     fun unmap() {
         val gateway = viaPmp
