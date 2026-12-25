@@ -1,0 +1,150 @@
+// Collects the native programs and the Motrix server that go into the APK.
+//   node runtime/build.mjs [abi ...]        (default: arm64-v8a)
+// Needs: git, tar, zip, cargo with the musl targets, python3 with ziglang,
+// and an llvm-strip. Output goes to app/build/runtime, which Gradle packages.
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, readdirSync } from 'node:fs'
+import { chmod, copyFile, cp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+
+const here = import.meta.dirname
+const lock = JSON.parse(await readFile(path.join(here, 'runtime.lock.json'), 'utf8'))
+const cache = path.join(here, '.cache')
+const output = path.join(here, '../app/build/runtime')
+const abis = process.argv.slice(2).length ? process.argv.slice(2) : ['arm64-v8a']
+const run = (command, args, options = {}) => execFileSync(command, args, { stdio: 'inherit', ...options })
+await mkdir(cache, { recursive: true })
+
+// ── Official server image, verified by digest ───────────────────────────────
+let token
+async function registry(kind, digest) {
+  const file = path.join(cache, digest.replace(':', '-'))
+  if (!existsSync(file)) {
+    token ??= (await (await fetch(`https://auth.docker.io/token?service=registry.docker.io&scope=repository:${lock.image}:pull`)).json()).token
+    const response = await fetch(`https://registry-1.docker.io/v2/${lock.image}/${kind}/${digest}`, {
+      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' },
+    })
+    if (!response.ok) throw new Error(`${kind} ${digest}: HTTP ${response.status}`)
+    await writeFile(`${file}.part`, Buffer.from(await response.arrayBuffer()))
+    await rename(`${file}.part`, file)
+  }
+  const actual = `sha256:${createHash('sha256').update(await readFile(file)).digest('hex')}`
+  if (actual !== digest) {
+    await rm(file)
+    throw new Error(`digest mismatch for ${digest}: ${actual}`)
+  }
+  return file
+}
+
+const WANTED = /^(app\/|usr\/local\/bin\/node$|lib\/ld-musl-|usr\/lib\/(libstdc\+\+|libgcc_s|libz)\.so)/
+async function unpackImage(abi) {
+  const root = path.join(cache, `root-${abi}`)
+  const stamp = path.join(root, '.digest')
+  const { manifest } = lock.abis[abi]
+  if (existsSync(stamp) && (await readFile(stamp, 'utf8')) === manifest) return root
+  await rm(root, { recursive: true, force: true })
+  await mkdir(root, { recursive: true })
+  const { layers } = JSON.parse(await readFile(await registry('manifests', manifest), 'utf8'))
+  for (const layer of layers) {
+    const file = await registry('blobs', layer.digest)
+    const names = execFileSync('tar', ['tzf', file], { encoding: 'utf8', maxBuffer: 1 << 28 }).split('\n')
+    const wanted = names.filter((name) => WANTED.test(name) && !name.endsWith('/'))
+    if (wanted.length) run('tar', ['xzf', file, '-C', root, '--no-same-owner', '-T', '-'], { input: wanted.join('\n'), stdio: ['pipe', 'inherit', 'inherit'] })
+  }
+  await writeFile(stamp, manifest)
+  return root
+}
+
+// ── Motrix source: the file publisher and notification texts ────────────────
+const source = path.join(cache, `motrix-${lock.motrix.version}`)
+if (!existsSync(path.join(source, '.patched'))) {
+  await rm(source, { recursive: true, force: true })
+  run('git', ['clone', '--quiet', '--depth', '1', '--branch', lock.motrix.tag, lock.motrix.repository, source])
+  run('git', ['-C', source, 'apply', path.join(here, 'finalize-fs/android-rename.patch')])
+  await writeFile(path.join(source, '.patched'), '')
+}
+
+function findStrip() {
+  for (const name of [process.env.LLVM_STRIP, 'llvm-strip', ...[21, 20, 19, 18, 17, 16, 15, 14].map((v) => `llvm-strip-${v}`)]) {
+    try {
+      if (name) execFileSync(name, ['--version'], { stdio: 'ignore' })
+      if (name) return name
+    } catch {}
+  }
+  throw new Error('llvm-strip not found: install the llvm package or set LLVM_STRIP')
+}
+const strip = findStrip()
+
+await rm(output, { recursive: true, force: true })
+const assets = path.join(output, 'assets')
+await mkdir(assets, { recursive: true })
+let app
+for (const abi of abis) {
+  const target = lock.abis[abi]
+  if (!target) throw new Error(`unknown abi ${abi}`)
+  const root = await unpackImage(abi)
+  const libs = path.join(output, 'jniLibs', abi)
+  await mkdir(libs, { recursive: true })
+  const put = async (from, name, stripped = false) => {
+    const to = path.join(libs, name)
+    await copyFile(from, to)
+    await chmod(to, 0o755)
+    if (stripped) run(strip, ['--strip-all', to])
+  }
+  const library = (name) => path.join(root, 'usr/lib', readdirSync(path.join(root, 'usr/lib')).find((file) => new RegExp(`^${name}\\.so\\.\\d+\\.\\d+`).test(file)))
+  await put(path.join(root, 'usr/local/bin/node'), 'libnode.so', true)
+  await put(path.join(root, 'lib', target.loader), 'libmusl.so')
+  await put(library('libstdc\\+\\+'), 'libstdcxx.so')
+  await put(library('libz'), 'libzlib.so') // for yt-dlp
+  await put(path.join(root, 'usr/lib/libgcc_s.so.1'), 'libgcc.so')
+  await put(path.join(root, 'app/bin/aria2c'), 'libaria2c.so')
+  await put(path.join(root, 'app/node_modules/better-sqlite3/prebuilds', target.sqlite), 'libbettersqlite3.so')
+
+  const compile = (name, input, ...flags) =>
+    run('python3', ['-m', 'ziglang', 'cc', '-target', target.triple, '-O2', '-s', '-Wall', '-Wno-deprecated-non-prototype',
+      '-Wl,-z,max-page-size=65536', ...flags, '-o', path.join(libs, name), path.join(here, 'src', input)], { stdio: ['ignore', 'inherit', 'pipe'] })
+  compile('libshim.so', 'shim.c', '-shared', '-fPIC')
+  compile('liblauncher.so', 'launcher.c', '-static')
+  const crate = path.join(source, 'packages/finalize-fs')
+  run('cargo', ['build', '--release', '--locked', '--target', target.rust], {
+    cwd: crate,
+    env: { ...process.env, RUSTFLAGS: '-C linker=rust-lld -C link-arg=-zmax-page-size=65536' },
+  })
+  await put(path.join(crate, 'target', target.rust, 'release/motrix-finalize-fs'), 'libfinalizefs.so')
+  app ??= path.join(root, 'app')
+}
+
+// ── Server, web interface and plugins ───────────────────────────────────────
+const staged = path.join(output, 'staged')
+await cp(app, staged, { recursive: true, filter: (from) => !/\/app\/bin(\/|$)|\/prebuilds\/|\.md$|\.d\.[cm]?ts$|\.map$/.test(from) || /THIRD_PARTY/.test(from) })
+await mkdir(path.join(staged, 'node_modules/better-sqlite3/prebuilds'), { recursive: true })
+await copyFile(path.join(here, 'src/preload.cjs'), path.join(staged, 'preload.cjs'))
+const web = path.join(staged, 'dist/renderer-web')
+await copyFile(path.join(here, 'src/bridge.js'), path.join(web, 'android-bridge.js'))
+const index = path.join(web, 'index.html')
+const html = await readFile(index, 'utf8')
+if (!html.includes('<head>')) throw new Error('index.html has no <head>')
+await writeFile(index, html.replace('<head>', '<head>\n    <script src="./android-bridge.js"></script>'))
+
+const texts = {}
+const flatten = (value, prefix, into) => {
+  for (const [key, child] of Object.entries(value)) {
+    if (typeof child === 'string') into[`${prefix}${key}`] = child
+    else flatten(child, `${prefix}${key}.`, into)
+  }
+  return into
+}
+const locales = path.join(source, 'src/shared/locales')
+for (const file of readdirSync(locales).filter((name) => name.endsWith('.json'))) {
+  const { notification, errors, onboarding } = JSON.parse(await readFile(path.join(locales, file), 'utf8'))
+  delete notification.center
+  texts[file.slice(0, -5)] = flatten({ notification, errors: errors ?? {}, disclaimer: onboarding.disclaimer }, '', {})
+}
+await writeFile(path.join(assets, 'notifications.json'), JSON.stringify(texts))
+
+run('zip', ['-q', '-r', '-X', '-6', path.join(assets, 'runtime.zip'), '.'], { cwd: staged })
+const id = createHash('sha256').update(await readFile(path.join(assets, 'runtime.zip'))).digest('hex')
+await writeFile(path.join(assets, 'runtime.id'), `${lock.motrix.version}-${id.slice(0, 16)}`)
+await rm(staged, { recursive: true })
+console.log(`runtime ready: ${abis.join(', ')}`)

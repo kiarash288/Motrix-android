@@ -1,0 +1,184 @@
+package app.motrix.android
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.DnsResolver
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.CancellationSignal
+import android.util.Log
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.util.concurrent.Executors
+
+/** Follows the active network and writes its addresses down for the server. */
+class NetworkMonitor(context: Context, private val file: File, private val onChange: (NetworkMonitor) -> Unit) {
+    private val manager = context.system<ConnectivityManager>()
+
+    @Volatile var dnsServers: List<InetAddress> = emptyList()
+        private set
+
+    @Volatile var gateway: Inet4Address? = null
+        private set
+
+    /** The phone's address on a Wi-Fi or cable network, or null. */
+    @Volatile var lanAddress: Inet4Address? = null
+        private set
+
+    private val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = update(network, properties)
+
+        override fun onLost(network: Network) {
+            dnsServers = emptyList()
+            gateway = null
+            lanAddress = null
+            onChange(this@NetworkMonitor)
+        }
+    }
+
+    fun start() {
+        val network = manager.activeNetwork
+        val properties = network?.let(manager::getLinkProperties)
+        if (network != null && properties != null) update(network, properties)
+        manager.registerDefaultNetworkCallback(callback)
+    }
+
+    fun stop() {
+        runCatching { manager.unregisterNetworkCallback(callback) }
+    }
+
+    private fun update(network: Network, properties: LinkProperties) {
+        dnsServers = properties.dnsServers
+        gateway = properties.routes.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address && !it.gateway!!.isAnyLocalAddress }
+            ?.gateway as Inet4Address?
+        val local = manager.getNetworkCapabilities(network)?.let {
+            it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || it.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        } ?: false
+        lanAddress = if (local) properties.linkAddresses.map { it.address }.filterIsInstance<Inet4Address>().firstOrNull() else null
+
+        val addresses = JSONArray()
+        for (link in properties.linkAddresses) {
+            val host = link.address.hostAddress?.substringBefore('%') ?: continue
+            val v4 = link.address is Inet4Address
+            addresses.put(
+                JSONObject().put("address", host).put("cidr", "$host/${link.prefixLength}")
+                    .put("family", if (v4) "IPv4" else "IPv6").put("internal", false)
+                    .put("mac", "00:00:00:00:00:00").put("netmask", if (v4) "255.255.255.0" else "ffff:ffff:ffff:ffff::"),
+            )
+        }
+        val name = properties.interfaceName ?: "net0"
+        val text = JSONObject().put("interfaces", JSONObject().put(name, addresses)).toString()
+        runCatching {
+            val next = File(file.path + ".new")
+            next.writeText(text)
+            next.renameTo(file)
+        }
+        onChange(this)
+    }
+}
+
+/**
+ * A DNS server on loopback for the bundled programs, which cannot ask Android
+ * for the servers of the current network. Android 10 and newer resolve the
+ * question themselves, so private DNS and VPNs keep working.
+ */
+class DnsForwarder(private val servers: () -> List<InetAddress>) {
+    private val socket = DatagramSocket(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+    private val pool = Executors.newCachedThreadPool()
+    val port get() = socket.localPort
+
+    fun start() {
+        Thread({
+            val buffer = ByteArray(4096)
+            while (!socket.isClosed) {
+                try {
+                    val packet = DatagramPacket(buffer, buffer.size)
+                    socket.receive(packet)
+                    val question = packet.data.copyOf(packet.length)
+                    val from = packet.socketAddress
+                    pool.execute { answer(question, from) }
+                } catch (error: Exception) {
+                    if (!socket.isClosed) Log.w(TAG, "receive", error)
+                }
+            }
+        }, "dns").start()
+    }
+
+    fun stop() {
+        socket.close()
+        pool.shutdownNow()
+    }
+
+    private fun reply(answer: ByteArray, to: java.net.SocketAddress) {
+        runCatching { socket.send(DatagramPacket(answer, answer.size, to)) }
+    }
+
+    private fun answer(question: ByteArray, from: java.net.SocketAddress) {
+        if (question.size < 12) return
+        if (Build.VERSION.SDK_INT < 29) {
+            forward(question)?.let { reply(it, from) }
+            return
+        }
+        DnsResolver.getInstance().rawQuery(
+            null, question, DnsResolver.FLAG_EMPTY, pool, CancellationSignal(),
+            object : DnsResolver.Callback<ByteArray> {
+                override fun onAnswer(answer: ByteArray, code: Int) {
+                    if (answer.size < 12) return
+                    answer[0] = question[0]
+                    answer[1] = question[1]
+                    reply(answer, from)
+                }
+
+                override fun onError(error: DnsResolver.DnsException) {
+                    pool.execute { forward(question)?.let { reply(it, from) } }
+                }
+            },
+        )
+    }
+
+    private fun forward(question: ByteArray): ByteArray? {
+        for (server in servers().ifEmpty { FALLBACK }) {
+            try {
+                DatagramSocket().use { upstream ->
+                    upstream.soTimeout = 2_500
+                    upstream.connect(server, 53)
+                    upstream.send(DatagramPacket(question, question.size))
+                    val packet = DatagramPacket(ByteArray(4096), 4096)
+                    upstream.receive(packet)
+                    if (packet.length >= 12 && packet.data[0] == question[0] && packet.data[1] == question[1]) {
+                        return packet.data.copyOf(packet.length)
+                    }
+                }
+            } catch (_: Exception) {
+                // Try the next server.
+            }
+        }
+        return null
+    }
+
+    private companion object {
+        const val TAG = "MotrixDns"
+        val FALLBACK: List<InetAddress> = listOf("1.1.1.1", "8.8.8.8").map(InetAddress::getByName)
+    }
+}
+
+object Lan {
+    /** The address that other devices on the same network can use. */
+    @Suppress("DEPRECATION")
+    fun address(context: Context): String? {
+        val manager = context.system<ConnectivityManager>()
+        return manager.allNetworks.firstNotNullOfOrNull { network ->
+            val type = manager.getNetworkCapabilities(network)
+            if (type?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true && type?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) != true) null
+            else manager.getLinkProperties(network)?.linkAddresses?.map { it.address }?.filterIsInstance<Inet4Address>()?.firstOrNull()?.hostAddress
+        }
+    }
+}
