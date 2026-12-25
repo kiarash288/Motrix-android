@@ -1,0 +1,100 @@
+# Builds the app with Gradle and tries it on Android emulators.
+# The APK itself is not published here: see "مجوزها" in README.md.
+name: Android
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Build the Motrix runtime
+        run: |
+          corepack enable
+          rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
+          pip install --break-system-packages ziglang==0.13.0
+          node runtime/build.mjs arm64-v8a x86_64
+      - name: Build the app
+        run: ./gradlew --no-daemon assembleDebug assembleRelease
+      # A cache reaches the next jobs, and unlike an artifact nobody else.
+      - uses: actions/cache/save@v6
+        with:
+          path: app/build/outputs/apk/debug/app-debug.apk
+          key: apk-${{ github.run_id }}
+
+  emulator:
+    needs: build
+    name: Android API ${{ matrix.api }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [26, 30, 36]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/cache/restore@v6
+        with:
+          path: app/build/outputs/apk/debug/app-debug.apk
+          key: apk-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - name: Use the app
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          app/test/emulator.sh ${{ matrix.api }} app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/screenshots"
+      - name: Keep the screenshots
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: screenshots-${{ matrix.api }}
+          path: ${{ runner.temp }}/screenshots
+          retention-days: 14
+
+  # The programs for phones, on the same kind of processor.
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Build the Motrix runtime
+        run: |
+          sudo apt-get update && sudo apt-get install -y llvm libfuse3-dev
+          command -v rustup || { curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"; }
+          rustup target add aarch64-unknown-linux-musl
+          pip install --break-system-packages ziglang==0.13.0 pyseccomp
+          corepack enable
+          node runtime/build.mjs arm64-v8a
+      - name: Test it with the limits of Android
+        run: |
+          export PYTHONPATH=$(python3 -m site --user-site)
+          gcc -O2 -Wall runtime/test/androidfs.c -o "$RUNNER_TEMP/androidfs" $(pkg-config --cflags --libs fuse3)
+          TOOLS=1 NO_RENAME2=1 node runtime/test/e2e.mjs arm64-v8a "$RUNNER_TEMP/androidfs"
+          ANDROID_API=36 node runtime/test/e2e.mjs arm64-v8a "$RUNNER_TEMP/androidfs"

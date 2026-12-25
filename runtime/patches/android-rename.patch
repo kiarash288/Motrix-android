@@ -1,0 +1,76 @@
+diff --git a/packages/finalize-fs/src/platform/unix/rename.rs b/packages/finalize-fs/src/platform/unix/rename.rs
+index 3a354ce..4455dd1 100644
+--- a/packages/finalize-fs/src/platform/unix/rename.rs
++++ b/packages/finalize-fs/src/platform/unix/rename.rs
+@@ -33,12 +33,11 @@ pub(crate) fn rename_opened_no_replace(
+     })()
+     .map_err(|e| operation_error(e, "validate_source", "not_attempted", None))?;
+ 
+-    rustix::fs::renameat_with(
++    rename_exclusive(
+         &artifact.parent,
+         &artifact.name,
+         &target_parent,
+         &target_name,
+-        rustix::fs::RenameFlags::NOREPLACE,
+     )
+     .map_err(|error| {
+         crate::error::rename_error(
+@@ -94,13 +93,7 @@ pub(crate) fn rename_no_replace(
+     })()
+     .map_err(|e| operation_error(e, "validate_source", "not_attempted", None))?;
+ 
+-    rustix::fs::renameat_with(
+-        &source_parent,
+-        &source_name,
+-        &target_parent,
+-        &target_name,
+-        rustix::fs::RenameFlags::NOREPLACE,
+-    )
++    rename_exclusive(&source_parent, &source_name, &target_parent, &target_name)
+     .map_err(|error| {
+         operation_error(
+             crate::error::native_error(error.into(), "renameat_with(NOREPLACE)", None),
+@@ -127,6 +120,42 @@ pub(crate) fn rename_no_replace(
+     ))
+ }
+ 
++/// Shared storage on Android 10 and older (sdcardfs) refuses both
++/// RENAME_NOREPLACE and hard links. There, check that the target is absent and
++/// rename. The gap between the two calls is accepted: the server is the only
++/// writer of these names.
++#[cfg(any(target_os = "macos", target_os = "linux"))]
++fn rename_exclusive(
++    source_parent: &std::os::fd::OwnedFd,
++    source_name: &CString,
++    target_parent: &std::os::fd::OwnedFd,
++    target_name: &CString,
++) -> rustix::io::Result<()> {
++    let exclusive = rustix::fs::renameat_with(
++        source_parent,
++        source_name,
++        target_parent,
++        target_name,
++        rustix::fs::RenameFlags::NOREPLACE,
++    );
++    match exclusive {
++        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS) => {
++            match rustix::fs::statat(
++                target_parent,
++                target_name,
++                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
++            ) {
++                Ok(_) => Err(rustix::io::Errno::EXIST),
++                Err(rustix::io::Errno::NOENT) => {
++                    rustix::fs::renameat(source_parent, source_name, target_parent, target_name)
++                }
++                Err(error) => Err(error),
++            }
++        }
++        result => result,
++    }
++}
++
+ #[cfg(any(target_os = "macos", target_os = "linux"))]
+ fn same_directory(
+     source: &std::os::fd::OwnedFd,

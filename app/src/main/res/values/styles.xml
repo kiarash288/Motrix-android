@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="accent">#5B5BFA</color>
+    <color name="background">#F4F4F5</color>
+    <color name="icon_background">#8A6AD6</color>
+    <bool name="light_bars">true</bool>
+
+    <style name="Motrix.Base" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Motrix.Settings.Base" parent="android:Theme.Material.Light" />
+
+    <style name="Motrix" parent="Motrix.Base">
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:windowBackground">@color/background</item>
+        <item name="android:statusBarColor">@color/background</item>
+        <item name="android:windowLightStatusBar">@bool/light_bars</item>
+    </style>
+    <style name="Motrix.Settings" parent="Motrix.Settings.Base">
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorPrimary">@color/background</item>
+        <item name="android:windowBackground">@color/background</item>
+        <item name="android:statusBarColor">@color/background</item>
+        <item name="android:windowLightStatusBar">@bool/light_bars</item>
+    </style>
+</resources>

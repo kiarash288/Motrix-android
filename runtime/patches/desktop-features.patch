@@ -1,0 +1,709 @@
+diff --git a/src/core/plugin/operations/operation-handlers.ts b/src/core/plugin/operations/operation-handlers.ts
+index 01184bc..b4db834 100644
+--- a/src/core/plugin/operations/operation-handlers.ts
++++ b/src/core/plugin/operations/operation-handlers.ts
+@@ -9,9 +9,11 @@ export function operationHandlers(
+       owner: OperationPrincipal,
+       value: unknown
+     ) => service.update(owner, value),
+-    [Commands.RevealPluginOperation]: async () => {
+-      throw new Error('pluginOperations.unsupported')
+-    },
++    // The page passes the path on to the Android app, which opens the folder.
++    [Commands.RevealPluginOperation]: async (
++      owner: OperationPrincipal,
++      value: unknown
++    ) => service.output(owner, String(value)),
+     [Commands.GetPluginOperations]: async (owner: OperationPrincipal) =>
+       service.state(owner),
+     [Commands.PreparePluginOperation]: async (
+diff --git a/src/core/plugin/operations/operation-service.ts b/src/core/plugin/operations/operation-service.ts
+index 0b1e204..842c230 100644
+--- a/src/core/plugin/operations/operation-service.ts
++++ b/src/core/plugin/operations/operation-service.ts
+@@ -111,6 +111,13 @@ export class OperationService {
+     }
+   }
+ 
++  /** Jobs that have not ended, which a phone has to stay awake for. */
++  activeCount(): number {
++    return [...this.jobs.values()].filter(
++      (job) => !isOperationTerminal(job.view.status)
++    ).length
++  }
++
+   catalog(): OperationDescriptor[] {
+     return this.deps.registry.list().flatMap((item) => {
+       const plugin = this.deps.registry.get(item.id)
+diff --git a/src/renderer/components/add-task/media-draft-panel.tsx b/src/renderer/components/add-task/media-draft-panel.tsx
+index 3808b9e..06b3aa3 100644
+--- a/src/renderer/components/add-task/media-draft-panel.tsx
++++ b/src/renderer/components/add-task/media-draft-panel.tsx
+@@ -3,7 +3,6 @@ import { Button } from '@renderer/components/ui/button'
+ 
+ import type { useMediaDrafts } from '@renderer/hooks/use-media-drafts'
+ import type { useVideoToolStatus } from '@renderer/hooks/use-video-tool-status'
+-import { usePlatformServices } from '@renderer/platform/services'
+ import { useState } from 'react'
+ import { useTranslation } from 'react-i18next'
+ import { MediaCard, MediaOptions } from './media-options'
+@@ -20,7 +19,6 @@ export function MediaDraftPanel({
+   onOpenSettings?: () => void
+ }) {
+   const { t } = useTranslation()
+-  const platform = usePlatformServices()
+   const [expanded, setExpanded] = useState(false)
+   const { rows, current, draft } = drafts
+   if (!current || tool.status === 'checking') return null
+@@ -31,9 +29,7 @@ export function MediaDraftPanel({
+           {t(
+             tool.status === 'disabled'
+               ? 'mediaPicker.enableTool'
+-              : platform.kind === 'web'
+-                ? 'mediaPicker.installServerTool'
+-                : 'mediaPicker.installTool'
++              : 'mediaPicker.installTool'
+           )}
+         </p>
+         {onOpenSettings && (
+diff --git a/src/renderer/features/plugin-operations/operation-form.tsx b/src/renderer/features/plugin-operations/operation-form.tsx
+index 93d6882..3ae8f11 100644
+--- a/src/renderer/features/plugin-operations/operation-form.tsx
++++ b/src/renderer/features/plugin-operations/operation-form.tsx
+@@ -3,6 +3,7 @@ import { CheckIcon, RevealFolderIcon } from '@renderer/components/icons'
+ import { Button } from '@renderer/components/ui/button'
+ import { Progress } from '@renderer/components/ui/progress'
+ import { invokeOperation } from '@renderer/features/plugin-operations/operation-client'
++import { hasHostFileActions } from '@renderer/platform/nas'
+ import { usePlatformServices } from '@renderer/platform/services'
+ import { Commands } from '@shared/protocol/commands'
+ import type { FilePickerOptions } from '@shared/schemas/file-picker'
+@@ -575,7 +576,7 @@ function OperationFormContent({
+                 >
+                   {output.location ?? output.name}
+                 </p>
+-                {__MOTRIX_TARGET__ === 'electron' && (
++                {hasHostFileActions() && (
+                   <Button
+                     size="sm"
+                     variant="outline"
+diff --git a/src/renderer/hooks/use-notification-toasts.ts b/src/renderer/hooks/use-notification-toasts.ts
+index a2810be..efe73e5 100644
+--- a/src/renderer/hooks/use-notification-toasts.ts
++++ b/src/renderer/hooks/use-notification-toasts.ts
+@@ -170,9 +170,7 @@ export function useNotificationToasts(): void {
+       const n = args[0] as AppNotification
+       const isCompatibilityWarning =
+         n.kind === NotificationKinds.EngineCompatibility
+-      const isTaskComplete =
+-        transport.platform !== 'web' &&
+-        n.kind === NotificationKinds.TaskComplete
++      const isTaskComplete = n.kind === NotificationKinds.TaskComplete
+       if (n.severity !== 'error' && !isCompatibilityWarning && !isTaskComplete)
+         return
+ 
+diff --git a/src/renderer/routes/dashboard/dashboard-page.tsx b/src/renderer/routes/dashboard/dashboard-page.tsx
+index b5317eb..732f9b9 100644
+--- a/src/renderer/routes/dashboard/dashboard-page.tsx
++++ b/src/renderer/routes/dashboard/dashboard-page.tsx
+@@ -181,7 +181,7 @@ export function DashboardPage() {
+       actions={dashboardActions}
+       headerClassName="px-2 compact-header:py-1"
+       actionsClassName="compact-header:min-h-[30px]"
+-      contentClassName="ps-2.5 pe-2 pt-4 pb-12"
++      contentClassName="ps-2.5 pe-2 pt-4 pb-12 max-md:pb-2"
+     >
+       <DashboardGrid
+         layout={layout}
+diff --git a/src/renderer/routes/dashboard/tiles/nat-tile.tsx b/src/renderer/routes/dashboard/tiles/nat-tile.tsx
+index f5ceffa..09a17e6 100644
+--- a/src/renderer/routes/dashboard/tiles/nat-tile.tsx
++++ b/src/renderer/routes/dashboard/tiles/nat-tile.tsx
+@@ -30,9 +30,7 @@ export interface NatTileProps {
+ }
+ 
+ export function NatTile({ viewport, className }: NatTileProps) {
+-  return __MOTRIX_TARGET__ === 'electron' ? (
+-    <ElectronNatTile viewport={viewport} className={className} />
+-  ) : null
++  return <ElectronNatTile viewport={viewport} className={className} />
+ }
+ 
+ function ElectronNatTile({ viewport, className }: NatTileProps) {
+diff --git a/src/renderer/routes/downloads/downloads-more-menu.tsx b/src/renderer/routes/downloads/downloads-more-menu.tsx
+index da439c7..a236053 100644
+--- a/src/renderer/routes/downloads/downloads-more-menu.tsx
++++ b/src/renderer/routes/downloads/downloads-more-menu.tsx
+@@ -19,13 +19,15 @@ import {
+ import { useEffect, useRef, useState } from 'react'
+ import { useTranslation } from 'react-i18next'
+ 
++/** On Android, Motrix closes itself instead of the computer. */
++const desktop = true
++
+ export function DownloadsMoreMenu() {
+   const { t } = useTranslation()
+   const [state, setState] = useState<CompletionShutdownState | null>(null)
+   const [pending, setPending] = useState(false)
+   const pendingRef = useRef(false)
+   const [now, setNow] = useState(Date.now)
+-  const desktop = transport.platform !== 'web'
+ 
+   useEffect(() => {
+     if (!desktop) return
+@@ -60,7 +62,7 @@ export function DownloadsMoreMenu() {
+       stop?.()
+       window.removeEventListener('focus', refresh)
+     }
+-  }, [desktop])
++  }, [])
+ 
+   useEffect(() => {
+     setNow(Date.now())
+diff --git a/src/renderer/routes/downloads/nat-badge.tsx b/src/renderer/routes/downloads/nat-badge.tsx
+index 23edcb9..96b3320 100644
+--- a/src/renderer/routes/downloads/nat-badge.tsx
++++ b/src/renderer/routes/downloads/nat-badge.tsx
+@@ -9,7 +9,7 @@ import { NAT_STATUS_TEXT_KEY, natBucket } from '@renderer/lib/nat-status'
+ import { useTranslation } from 'react-i18next'
+ 
+ export function NatBadge() {
+-  return __MOTRIX_TARGET__ === 'electron' ? <ElectronNatBadge /> : null
++  return <ElectronNatBadge />
+ }
+ 
+ function ElectronNatBadge() {
+diff --git a/src/renderer/routes/plugins/plugin-detail-page.tsx b/src/renderer/routes/plugins/plugin-detail-page.tsx
+index a5de731..baeb24b 100644
+--- a/src/renderer/routes/plugins/plugin-detail-page.tsx
++++ b/src/renderer/routes/plugins/plugin-detail-page.tsx
+@@ -31,7 +31,6 @@ import {
+ } from '@renderer/components/ui/tooltip'
+ import { transport } from '@renderer/lib/transport'
+ import { cn } from '@renderer/lib/utils'
+-import { usePlatformServices } from '@renderer/platform/services'
+ import { Commands } from '@shared/protocol/commands'
+ import type { JsonSchemaNode, PluginManifestDTO } from '@shared/types/plugin'
+ import { useEffect, useState } from 'react'
+@@ -58,6 +57,9 @@ import { usePlugins } from './hooks/use-plugins'
+ import { useRegistryEntry, useRegistryUpdates } from './hooks/use-registry'
+ import { type UpdateChannel, usePluginsStore } from './store'
+ 
++/** The Android build updates built-in plugins from the server process. */
++const UPDATES_BUILTINS = true
++
+ type DetailTab = 'operations' | 'overview' | 'settings' | 'access' | 'logs'
+ 
+ export function PluginDetailPage() {
+@@ -66,8 +68,6 @@ export function PluginDetailPage() {
+   const navigate = useNavigate()
+   const { t } = useTranslation()
+   const detail = usePluginDetail(id)
+-  const platform = usePlatformServices()
+-  const isElectron = platform.kind === 'electron'
+   // Deeplinks (motrix://plugins/<id>) mount this sibling route directly, so
+   // PluginsPage — the only other caller — never runs. Trigger the update scan
+   // here too so the "Update to vX" affordance appears on cold-start deeplinks.
+@@ -258,7 +258,7 @@ export function PluginDetailPage() {
+                   updateVersion={update.latestVersion}
+                 />
+               ) : (
+-                (isElectron || update?.channel !== 'builtin') && (
++                (UPDATES_BUILTINS || update?.channel !== 'builtin') && (
+                   <Tooltip>
+                     <TooltipTrigger
+                       render={
+@@ -306,7 +306,7 @@ export function PluginDetailPage() {
+                   </Tooltip>
+                 )
+               )}
+-              {platform.kind === 'electron' &&
++              {UPDATES_BUILTINS &&
+                 listEntry.source?.type === 'builtin-update' && (
+                   <Tooltip>
+                     <TooltipTrigger
+diff --git a/src/renderer/routes/settings/cards/general-dialog.tsx b/src/renderer/routes/settings/cards/general-dialog.tsx
+index 4c31f0e..5d58f59 100644
+--- a/src/renderer/routes/settings/cards/general-dialog.tsx
++++ b/src/renderer/routes/settings/cards/general-dialog.tsx
+@@ -270,28 +270,28 @@ export function GeneralDialog({
+           <Separator className="my-4" />
+         </>
+       )}
++      {isWeb && (
++        <>
++          {boolRow('warnBeforeQuit', 'settings.general.warnBeforeQuitDesc')}
++          <Separator className="my-4" />
++        </>
++      )}
+       <h3 className="text-sm font-semibold">
+         {t('settings.general.notifications')}
+       </h3>
+-      {!isWeb && (
+-        <p className="text-xs text-muted-foreground">
+-          {t('settings.general.notificationsDesc')}
+-        </p>
++      <p className="text-xs text-muted-foreground">
++        {t('settings.general.notificationsDesc')}
++      </p>
++      {notificationRow(
++        'notifyOnComplete',
++        'notifyInAppOnComplete',
++        'settings.general.downloadCompleted'
++      )}
++      {notificationRow(
++        'notifyOnError',
++        'notifyInAppOnError',
++        'settings.general.downloadFailed'
+       )}
+-      {isWeb
+-        ? boolRow('notifyInAppOnComplete')
+-        : notificationRow(
+-            'notifyOnComplete',
+-            'notifyInAppOnComplete',
+-            'settings.general.downloadCompleted'
+-          )}
+-      {isWeb
+-        ? boolRow('notifyInAppOnError')
+-        : notificationRow(
+-            'notifyOnError',
+-            'notifyInAppOnError',
+-            'settings.general.downloadFailed'
+-          )}
+       <SettingsSelectField
+         control={form.control}
+         name="notificationBadgeStyle"
+diff --git a/src/renderer/routes/settings/cards/integration/integration-dialog.tsx b/src/renderer/routes/settings/cards/integration/integration-dialog.tsx
+index e5ebbbc..8f7d0b2 100644
+--- a/src/renderer/routes/settings/cards/integration/integration-dialog.tsx
++++ b/src/renderer/routes/settings/cards/integration/integration-dialog.tsx
+@@ -51,7 +51,6 @@ import { ClientPairingSwitch } from './client-pairing-switch'
+ import { MediaToolsSection } from './media-tools-section'
+ import { PendingApprovalsSection } from './pending-approvals-section'
+ import { SystemProtocolsSection } from './system-protocols-section'
+-import { YtdlpSettingsCard } from './ytdlp-settings-card'
+ import { YtdlpToolsSection } from './ytdlp-tools-section'
+ 
+ export type IntegrationFormValues = z.infer<typeof integrationFormSchema>
+@@ -334,11 +333,7 @@ export function IntegrationDialog({
+                     >
+                       {t('settings.integration.media.title')}
+                     </h3>
+-                    {__MOTRIX_TARGET__ === 'electron' && !isWeb ? (
+-                      <YtdlpToolsSection />
+-                    ) : (
+-                      <YtdlpSettingsCard />
+-                    )}
++                    <YtdlpToolsSection />
+                     <MediaToolsSection />
+                   </section>
+                 </fieldset>
+diff --git a/src/renderer/routes/settings/cards/integration/ytdlp-tools-section.tsx b/src/renderer/routes/settings/cards/integration/ytdlp-tools-section.tsx
+index b5e3b07..5bc39de 100644
+--- a/src/renderer/routes/settings/cards/integration/ytdlp-tools-section.tsx
++++ b/src/renderer/routes/settings/cards/integration/ytdlp-tools-section.tsx
+@@ -87,69 +87,71 @@ export function YtdlpToolsSection() {
+         </YtdlpToolHeader>
+       )}
+     >
+-      <FormField
+-        control={form.control}
+-        name="media.ytdlpBinaryPath"
+-        render={({ field }) => (
+-          <SettingsFormRow className="grid min-w-0 gap-1.5">
+-            <FormLabel>
+-              {t('settings.integration.media.ytdlp.binaryPath')}
+-            </FormLabel>
+-            <div className="flex min-w-0 items-center gap-2">
+-              <FormControl>
+-                <Input
+-                  {...field}
+-                  dir="ltr"
+-                  spellCheck={false}
+-                  data-testid="ytdlp-binary-path-input"
+-                  placeholder={t(
+-                    'settings.integration.media.ytdlp.binaryPathPlaceholder'
+-                  )}
+-                  className="h-8 font-mono text-xs md:text-xs"
+-                />
+-              </FormControl>
+-              {platform?.pickFile && (
+-                <Button
+-                  type="button"
+-                  variant="outline"
+-                  size="sm"
+-                  className="shrink-0"
+-                  onClick={async () => {
+-                    try {
+-                      const selected = await platform.pickFile?.({
+-                        kind: 'open',
+-                        defaultPath: field.value || detectedPath,
+-                      })
+-                      if (selected) field.onChange(selected)
+-                    } catch {
+-                      platform.notify(
+-                        'error',
+-                        'directoryPicker.errors.unavailable'
+-                      )
+-                    }
+-                  }}
+-                >
+-                  {t('settings.common.browse')}
+-                </Button>
+-              )}
+-            </div>
+-            <FormDescription className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-xs">
+-              {pathDirty ? (
+-                t('settings.integration.media.ytdlp.pendingPath')
+-              ) : detectedPath ? (
+-                <>
+-                  <span>
+-                    {t('settings.integration.media.detection.activePath')}
+-                  </span>
+-                  <MiddleEllipsis text={detectedPath} />
+-                </>
+-              ) : (
+-                t('settings.integration.media.ytdlp.binaryPathDesc')
+-              )}
+-            </FormDescription>
+-          </SettingsFormRow>
+-        )}
+-      />
++      {transport.platform !== 'web' && (
++        <FormField
++          control={form.control}
++          name="media.ytdlpBinaryPath"
++          render={({ field }) => (
++            <SettingsFormRow className="grid min-w-0 gap-1.5">
++              <FormLabel>
++                {t('settings.integration.media.ytdlp.binaryPath')}
++              </FormLabel>
++              <div className="flex min-w-0 items-center gap-2">
++                <FormControl>
++                  <Input
++                    {...field}
++                    dir="ltr"
++                    spellCheck={false}
++                    data-testid="ytdlp-binary-path-input"
++                    placeholder={t(
++                      'settings.integration.media.ytdlp.binaryPathPlaceholder'
++                    )}
++                    className="h-8 font-mono text-xs md:text-xs"
++                  />
++                </FormControl>
++                {platform?.pickFile && (
++                  <Button
++                    type="button"
++                    variant="outline"
++                    size="sm"
++                    className="shrink-0"
++                    onClick={async () => {
++                      try {
++                        const selected = await platform.pickFile?.({
++                          kind: 'open',
++                          defaultPath: field.value || detectedPath,
++                        })
++                        if (selected) field.onChange(selected)
++                      } catch {
++                        platform.notify(
++                          'error',
++                          'directoryPicker.errors.unavailable'
++                        )
++                      }
++                    }}
++                  >
++                    {t('settings.common.browse')}
++                  </Button>
++                )}
++              </div>
++              <FormDescription className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-xs">
++                {pathDirty ? (
++                  t('settings.integration.media.ytdlp.pendingPath')
++                ) : detectedPath ? (
++                  <>
++                    <span>
++                      {t('settings.integration.media.detection.activePath')}
++                    </span>
++                    <MiddleEllipsis text={detectedPath} />
++                  </>
++                ) : (
++                  t('settings.integration.media.ytdlp.binaryPathDesc')
++                )}
++              </FormDescription>
++            </SettingsFormRow>
++          )}
++        />
++      )}
+     </YtdlpSettingsCard>
+   )
+ }
+diff --git a/src/renderer/routes/settings/cards/network-dialog.tsx b/src/renderer/routes/settings/cards/network-dialog.tsx
+index 41284af..0aac688 100644
+--- a/src/renderer/routes/settings/cards/network-dialog.tsx
++++ b/src/renderer/routes/settings/cards/network-dialog.tsx
+@@ -19,7 +19,6 @@ import {
+ import { Separator } from '@renderer/components/ui/separator'
+ import { pickDirty } from '@renderer/lib/form-utils'
+ import { saveSettings } from '@renderer/lib/settings-save'
+-import { transport } from '@renderer/lib/transport'
+ import {
+   DEFAULT_ENGINE_SETTINGS,
+   DEFAULT_NAT_SETTINGS,
+@@ -46,6 +45,9 @@ export interface NetworkFields {
+   engine: { dnsMode: DnsResolutionMode }
+ }
+ 
++/** The Android build maps ports from the server process. */
++const NAT_IN_SERVER = true
++
+ const DEFAULTS: NetworkFields = {
+   proxy: { ...DEFAULT_PROXY_SETTINGS },
+   nat: { ...DEFAULT_NAT_SETTINGS },
+@@ -159,7 +161,7 @@ export function NetworkDialog({
+ 
+       <Separator className="my-4" />
+ 
+-      {transport.platform !== 'web' && (
++      {NAT_IN_SERVER && (
+         <>
+           <h3 className="text-sm font-semibold text-foreground">
+             {t('settings.network.nat.title')}
+diff --git a/src/server/bridge/remote-extension-host-policy.ts b/src/server/bridge/remote-extension-host-policy.ts
+index 949d2d9..64d2686 100644
+--- a/src/server/bridge/remote-extension-host-policy.ts
++++ b/src/server/bridge/remote-extension-host-policy.ts
+@@ -1,3 +1,4 @@
++import { isIP } from 'node:net'
+ import {
+   isIssuedRemoteExtensionConfig,
+   type RemoteExtensionConfig,
+@@ -98,6 +99,16 @@ function canonicalRequestAuthority(
+   return parsed.host
+ }
+ 
++/**
++ * The phone's address changes with the network, so it cannot be configured in
++ * advance. Only names need the exact match: another site can point its own name
++ * at the phone (DNS rebinding), but never a numeric address.
++ */
++function isPhoneAddress(authority: string): boolean {
++  const { hostname } = new URL(`http://${authority}`)
++  return hostname === 'localhost' || isIP(hostname.replace(/^\[|\]$/gu, '')) > 0
++}
++
+ interface ExpectedAuthority {
+   authority: string
+   requestProtocol: 'http:' | 'https:'
+@@ -173,7 +184,7 @@ export function evaluateRemoteExtensionHost(
+     expected.requestProtocol
+   )
+   if (actual === null) return rejected('malformed-host')
+-  return actual === expected.authority
++  return actual === expected.authority || isPhoneAddress(actual)
+     ? ALLOWED
+     : rejected('authority-mismatch')
+ }
+diff --git a/src/server/index.ts b/src/server/index.ts
+index 82e6f52..110b695 100644
+--- a/src/server/index.ts
++++ b/src/server/index.ts
+@@ -126,6 +126,16 @@ import type { AppSettings } from '@shared/types/settings'
+ import { type DownloadTask, TaskKind } from '@shared/types/task'
+ import pino from 'pino'
+ import packageJson from '../../package.json' with { type: 'json' }
++import {
++  androidQueryHandlers,
++  builtinOverlayDir,
++  createAndroidBuiltinUpdates,
++  createAndroidCompletion,
++  createAndroidNat,
++  createAndroidWork,
++  createAndroidYtdlp,
++  forwardAndroidNotifications,
++} from './android-features'
+ import { ServerUpdateService } from './app-update-service'
+ import {
+   bootstrapBridgeForServer,
+@@ -617,6 +627,7 @@ async function main() {
+     security: pluginSecurity,
+     pluginsDir,
+     builtinDir,
++    overlayDir: builtinOverlayDir(platform.userDataDir),
+     stateStore: pluginStateStore,
+     hostVersion: appVersion,
+     hostLanguage,
+@@ -1086,6 +1097,10 @@ async function main() {
+     recordSamples: (tasks) => taskInspectorActivityRuntime.recordSamples(tasks),
+   })
+ 
++  const androidWork = createAndroidWork(eventBus, {
++    getTasks: () => taskManager.getAll(),
++    getOperations: () => pluginRuntime.operations.activeCount(),
++  })
+   const pollingScheduler = new PollingScheduler(
+     rpcClient,
+     eventBus,
+@@ -1095,7 +1110,7 @@ async function main() {
+       // A stopped scheduler may still finish an RPC that was already in
+       // flight. Ignore that late sample once shutdown owns the final flush.
+       if (acceptingTransferStats) transferStats.record(stats)
+-      eventBus.emit(Events.StatsUpdated, stats)
++      eventBus.emit(Events.StatsUpdated, { ...stats, ...androidWork() })
+     },
+     handlePolledTasks
+   )
+@@ -1286,7 +1301,43 @@ async function main() {
+     segmentAria2: mediaRuntime.segmentAria2,
+     tmpRoot: mediaRuntime.tmpRoot,
+   })
++  const androidNat = createAndroidNat({
++    eventBus,
++    settingsManager,
++    isEngineReady: () => supervisor.getState() === EngineState.Ready,
++  })
++  const androidYtdlp = createAndroidYtdlp({
++    eventBus,
++    settingsManager,
++    userDataDir: platform.userDataDir,
++  })
++  const androidBuiltins = createAndroidBuiltinUpdates({
++    eventBus,
++    fetchImpl: pluginHttpClient.fetch,
++    hostVersion,
++    pluginHost,
++    pluginRegistry,
++    registryClient,
++    security: pluginSecurity,
++    supersede: (executable, at) =>
++      pluginRuntime.hooks.supersede(executable, at),
++    userDataDir: platform.userDataDir,
++  })
++  runShellAsyncWork('builtin updater orphan cleanup', androidBuiltins.start)
++  forwardAndroidNotifications(eventBus, settingsManager)
++  const androidCompletion = createAndroidCompletion({
++    eventBus,
++    getTasks: () => taskManager.getAll(),
++    isEngineReady: () =>
++      shellAsyncWork.isAccepting() &&
++      supervisor.getState() === EngineState.Ready &&
++      rpcClient.isConnected(),
++    getStats: () => adapter.getGlobalStats(),
++    save: () => sessionManager.save(),
++    onError: (err) => log.warn({ err }, 'closing after downloads failed'),
++  })
+   const pageResolver = createShellYtdlpResolver({
++    installation: androidYtdlp.installation,
+     getMediaSettings: () => ({
+       ...settingsManager.getMedia(),
+       ytdlpBinaryPath: '',
+@@ -1474,7 +1525,10 @@ async function main() {
+     log: getLogger('magnet-selection-timeout'),
+   })
+   shutdownActions.drainMagnet = async () => {
++    androidYtdlp.stop()
++    androidCompletion.stop()
+     await Promise.all([
++      androidNat.stop(),
+       selections.stopAndDrain(),
+       pageTransfers.coordinator.stopAndDrain(),
+       selectionTimeout.stopAndDrain(),
+@@ -1569,8 +1623,22 @@ async function main() {
+         : undefined,
+     remoteExtensionConfig,
+     torrentBodyLimitBytes,
+-    commandHandlers: { ...commandHandlers, ...nasSettings?.commandHandlers },
+-    queryHandlers: { ...queryHandlers, ...nasSettings?.queryHandlers },
++    commandHandlers: {
++      ...commandHandlers,
++      ...androidNat.commandHandlers,
++      ...androidYtdlp.commandHandlers,
++      ...androidBuiltins.commandHandlers,
++      ...androidCompletion.commandHandlers,
++      ...nasSettings?.commandHandlers,
++    },
++    queryHandlers: {
++      ...queryHandlers,
++      ...androidNat.queryHandlers,
++      ...androidYtdlp.queryHandlers,
++      ...androidCompletion.queryHandlers,
++      ...androidQueryHandlers,
++      ...nasSettings?.queryHandlers,
++    },
+     bridgeCommandHandlers: bridgeManager.bridgeCommandHandlers,
+     bridgeQueryHandlers: bridgeManager.bridgeQueryHandlers,
+     eventBus,
+@@ -1744,6 +1812,7 @@ async function main() {
+     if (settingsManager.getApp().checkForUpdatesOnLaunch) {
+       runShellAsyncWork('automatic update check', () => updateService.check())
+     }
++    runShellAsyncWork('NAT manager start', androidNat.start)
+     runShellAsyncWork('tracker manager init', async () => {
+       try {
+         await trackerManager.init()
+@@ -2342,6 +2411,7 @@ async function main() {
+       startupExitCode = 1
+     }
+   )
++  androidCompletion.start()
+ }
+ 
+ main().catch(async (err) => {
+diff --git a/src/server/ipc/commands.ts b/src/server/ipc/commands.ts
+index b6e733a..0fd264b 100644
+--- a/src/server/ipc/commands.ts
++++ b/src/server/ipc/commands.ts
+@@ -231,7 +231,6 @@ export function buildServerCommandHandlers(
+       }
+       return partial
+     },
+-    communityUpdatesOnly: true,
+     stagePluginInstall: (payload) =>
+       pluginInstallService.stage(payload, pluginHost),
+   })
+diff --git a/src/shared/protocol/events.ts b/src/shared/protocol/events.ts
+index 21553b4..b9cc7dd 100644
+--- a/src/shared/protocol/events.ts
++++ b/src/shared/protocol/events.ts
+@@ -122,6 +122,8 @@ export const Events = {
+   // Notifications
+   // Payload: AppNotification.
+   NotificationAdded: 'event:notificationAdded',
++  // Payload: AppNotification & { show: boolean }, for the Android app only.
++  AndroidNotification: 'event:androidNotification',
+   // No payload; consumers refetch the unread badge count and panel list.
+   NotificationsChanged: 'event:notificationsChanged',
+   // Payload: EngineFailurePayload (Task 13). NOT included in
+diff --git a/src/shared/protocol/forwardable-events.ts b/src/shared/protocol/forwardable-events.ts
+index d8123cd..2853521 100644
+--- a/src/shared/protocol/forwardable-events.ts
++++ b/src/shared/protocol/forwardable-events.ts
+@@ -61,6 +61,8 @@ export const ForwardableEvents = [
+   Events.PluginActivationCapExceeded,
+   Events.SpeedLimitChanged,
+   Events.NotificationAdded,
++  Events.AndroidNotification,
++  Events.CompletionShutdownChanged,
+   Events.NotificationsChanged,
+   // Bridge pairing and session events keep the web renderer's approval UI and
+   // profile connection status synchronized, same as Electron IPC.
+diff --git a/vite.server.config.ts b/vite.server.config.ts
+index 42aa400..bbfb2b5 100644
+--- a/vite.server.config.ts
++++ b/vite.server.config.ts
+@@ -23,13 +23,15 @@ function isExternal(id: string): boolean {
+   if (nodeBuiltinSet.has(id)) return true
+   // Bundle the pure metadata parser into each host target.
+   if (matchesPackage(id, '@motrix/torrent')) return false
++  // The server image has no copy, because only the desktop app maps ports.
++  if (matchesPackage(id, '@motrix/nat')) return false
+   return productionDeps.some((name) => matchesPackage(id, name))
+ }
+ 
+ export default defineConfig({
+   publicDir: false,
+   // Published packages are externalized by SSR unless explicitly bundled.
+-  ssr: { noExternal: ['@motrix/torrent'] },
++  ssr: { noExternal: ['@motrix/torrent', '@motrix/nat'] },
+   build: {
+     outDir: 'dist/server',
+     emptyOutDir: true,

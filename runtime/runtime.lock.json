@@ -1,0 +1,20 @@
+{
+  "motrix": { "version": "2.7.2", "repository": "https://github.com/agalwood/Motrix", "tag": "v2.7.2", "commit": "8c33f39ccba0537f453cffba03ea6341fc6f49b0" },
+  "image": "motrixapp/motrix-server",
+  "abis": {
+    "arm64-v8a": {
+      "manifest": "sha256:789dbc49d68c82abd8f6f8b453d1367b9f274ba29c788f6bc60d085ec491028c",
+      "triple": "aarch64-linux-musl",
+      "rust": "aarch64-unknown-linux-musl",
+      "loader": "ld-musl-aarch64.so.1",
+      "sqlite": "linuxmusl-arm64.node"
+    },
+    "x86_64": {
+      "manifest": "sha256:1e6555dd7abf33ff7edfbe0b727c40c9c858a9c8544d614df8ffe418dbfaba80",
+      "triple": "x86_64-linux-musl",
+      "rust": "x86_64-unknown-linux-musl",
+      "loader": "ld-musl-x86_64.so.1",
+      "sqlite": "linuxmusl-x64.node"
+    }
+  }
+}
