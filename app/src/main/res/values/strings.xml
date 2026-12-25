@@ -4,6 +4,7 @@
     <string name="channel_status">Speed and status</string>
     <string name="channel_done">Finished downloads</string>
     <string name="channel_error">Errors</string>
+    <string name="channel_pairing">Connection requests</string>
     <string name="status_starting">Starting Motrix…</string>
     <string name="status_failed">Motrix could not start.</string>
     <string name="status_idle">No active downloads</string>
@@ -12,6 +13,8 @@
     <string name="pause_all">Pause all</string>
     <string name="resume_all">Resume all</string>
     <string name="quit">Quit</string>
+    <string name="cancel">Cancel</string>
+    <string name="closing">Motrix closes soon</string>
     <string name="retry">Try again</string>
     <string name="no_app">No app on this phone can open this.</string>
     <string name="open_file">Open file</string>
@@ -22,7 +25,7 @@
     <string name="file_not_saved">The file could not be saved.</string>
     <string name="copied">Copied</string>
     <string name="phone_settings">Phone</string>
-    <string name="phone_settings_summary">Background, start at boot, remote access, video tools</string>
+    <string name="phone_settings_summary">Background, start at boot, access from other devices</string>
     <string name="group_background">Background</string>
     <string name="boot_title">Start when the phone starts</string>
     <string name="boot_summary">Continues your downloads after a restart</string>
@@ -32,19 +35,10 @@
     <string name="group_network">Network</string>
     <string name="lan_title">Access from other devices</string>
     <string name="lan_summary">Lets a computer on your Wi-Fi open this Motrix in its browser. The connection is not encrypted, so only use it on a network you trust.</string>
-    <string name="lan_address">Open %1$s in a browser on the same network</string>
+    <string name="lan_address">Open %1$s in a browser on the same network.\nServer address for the Motrix extension in a browser on a computer: %2$s</string>
     <string name="lan_no_network">On, but the phone is not connected to Wi-Fi or Motrix is still starting</string>
     <string name="password_title">Password for other devices</string>
     <string name="password_summary">Shown when access is on</string>
-    <string name="ports_title">Open router ports for torrents</string>
-    <string name="ports_summary">Asks the router over UPnP or NAT-PMP, for more peers. Only on Wi-Fi.</string>
-    <string name="ports_open">The router opened the ports</string>
-    <string name="group_video">Video downloads</string>
-    <string name="ytdlp_title">yt-dlp</string>
-    <string name="ytdlp_summary">Needed to download videos from websites. Tap to download it (about 35 MB) from its official GitHub page.</string>
-    <string name="ytdlp_installed">Installed. Tap to update.</string>
-    <string name="ytdlp_installing">Downloading… %1$d%%</string>
-    <string name="ytdlp_failed">Not installed: %1$s</string>
     <string name="group_about">About</string>
     <string name="log_title">Share the log</string>
     <string name="log_summary">For finding the cause of a problem. It can contain download addresses.</string>

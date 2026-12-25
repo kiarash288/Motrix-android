@@ -35,7 +35,6 @@ class PhoneSettingsActivity : Activity() {
 @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
 class PhoneSettings : PreferenceFragment(), SharedPreferences.OnSharedPreferenceChangeListener {
     private lateinit var prefs: Prefs
-    private var installing = false
 
     private fun preference(key: String): Preference = findPreference(key)
 
@@ -45,7 +44,6 @@ class PhoneSettings : PreferenceFragment(), SharedPreferences.OnSharedPreference
         addPreferencesFromResource(R.xml.phone_settings)
         preference("battery").setOnPreferenceClickListener { askForBattery() }
         preference("password").setOnPreferenceClickListener { copyPassword() }
-        preference("ytdlp").setOnPreferenceClickListener { installYtDlp() }
         preference("log").setOnPreferenceClickListener { shareLog() }
         preference("version").summary = "${BuildConfig.VERSION_NAME} (Motrix ${activity.assets.open("runtime.id").bufferedReader().readText().substringBefore('-')})"
     }
@@ -69,21 +67,16 @@ class PhoneSettings : PreferenceFragment(), SharedPreferences.OnSharedPreference
         preference(Prefs.LAN_ACCESS).summary = when {
             !prefs.lanAccess -> getString(R.string.lan_summary)
             address == null || ready == null -> getString(R.string.lan_no_network)
-            else -> getString(R.string.lan_address, ready.api.origin.replace("127.0.0.1", address))
+            else -> getString(R.string.lan_address, ready.api.origin.replace("127.0.0.1", address), "ws://$address:${Runtime.EXTENSION_PORT}")
         }
         preference("password").apply {
             isEnabled = prefs.lanAccess
             summary = if (prefs.lanAccess) prefs.token else getString(R.string.password_summary)
         }
-        preference(Prefs.PORT_MAPPING).setSummary(if (MotrixService.portsOpen && prefs.portMapping) R.string.ports_open else R.string.ports_summary)
-        if (!installing) preference("ytdlp").setSummary(if (YtDlp(Runtime(activity)).installed) R.string.ytdlp_installed else R.string.ytdlp_summary)
     }
 
     override fun onSharedPreferenceChanged(store: SharedPreferences?, key: String?) {
-        when (key) {
-            Prefs.LAN_ACCESS -> MotrixService.send(activity, MotrixService.ACTION_RESTART)
-            Prefs.PORT_MAPPING -> MotrixService.send(activity, MotrixService.ACTION_PORTS)
-        }
+        if (key == Prefs.LAN_ACCESS) MotrixService.send(activity, MotrixService.ACTION_RESTART)
         refresh()
     }
 
@@ -98,33 +91,6 @@ class PhoneSettings : PreferenceFragment(), SharedPreferences.OnSharedPreference
     private fun copyPassword(): Boolean {
         activity.system<ClipboardManager>().setPrimaryClip(ClipData.newPlainText("Motrix", prefs.token))
         toast(getString(R.string.copied))
-        return true
-    }
-
-    private fun installYtDlp(): Boolean {
-        if (installing) return true
-        installing = true
-        val item = preference("ytdlp")
-        val owner = activity
-        item.summary = getString(R.string.ytdlp_installing, 0)
-        Thread {
-            val result = runCatching {
-                val tool = YtDlp(Runtime(owner.applicationContext))
-                var shown = 0
-                tool.install { percent ->
-                    if (percent != shown) {
-                        shown = percent
-                        owner.runOnUiThread { item.summary = owner.getString(R.string.ytdlp_installing, percent) }
-                    }
-                }
-                (MotrixService.state as? MotrixService.State.Ready)?.let { tool.enable(it.api) }
-            }
-            owner.runOnUiThread {
-                installing = false
-                val error = result.exceptionOrNull()
-                item.summary = if (error == null) owner.getString(R.string.ytdlp_installed) else owner.getString(R.string.ytdlp_failed, error.message)
-            }
-        }.start()
         return true
     }
 

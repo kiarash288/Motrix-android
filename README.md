@@ -6,11 +6,11 @@
 
 ## ساخت APK
 
-پیش‌نیاز: Node.js 22+، JDK 17+، ‏Android SDK 35، ‏git، ‏Rust با rustup، ‏Python 3 با `pip install ziglang==0.13.0`، و `llvm-strip`.
+پیش‌نیاز: Node.js 22 یا 24 همراه corepack، ‏JDK 17+، ‏Android SDK 35، ‏git، ‏Rust با rustup، ‏Python 3 با `pip install ziglang==0.13.0`، و `llvm-strip`.
 
 ```bash
 rustup target add aarch64-unknown-linux-musl
-node runtime/build.mjs          # هستهٔ Motrix را دریافت و آماده می‌کند
+node runtime/build.mjs          # کد Motrix را دریافت می‌کند، وصله می‌زند و می‌سازد
 ./gradlew assembleRelease       # app/build/outputs/apk/release/
 ```
 
@@ -20,8 +20,10 @@ node runtime/build.mjs          # هستهٔ Motrix را دریافت و آما�
 
 | مسیر | کار |
 | --- | --- |
-| `runtime/build.mjs`، `runtime.lock.json` | دریافت فایل‌های رسمی با اثرانگشت ثابت و بسته‌بندی آن‌ها |
-| `runtime/src/` | سازگار کردن Node.js و aria2 با اندروید، و اتصال صفحه به گوشی |
+| `runtime/build.mjs`، `runtime.lock.json` | دریافت کد و فایل‌های رسمی با نسخه و اثرانگشت ثابت، ساخت و بسته‌بندی آن‌ها |
+| `runtime/patches/`، `runtime/src/android-features.ts` | روشن کردن امکاناتی که Motrix فقط در نسخهٔ دسکتاپ دارد |
+| `runtime/src/texts.json` | متن‌های مخصوص گوشی و ترجمه‌های فارسی که در نسخهٔ اصلی نبود |
+| بقیهٔ `runtime/src/` | سازگار کردن Node.js و aria2 با اندروید، و اتصال صفحه به گوشی |
 | `runtime/test/` | آزمایش هسته روی لینوکس با شبیه‌سازی محدودیت‌های اندروید |
 | `app/` | برنامهٔ اندروید (Kotlin، بدون کتابخانهٔ جانبی) |
 

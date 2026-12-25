@@ -61,6 +61,18 @@ class MainActivity : Activity() {
         if (prefs.noticeAccepted) begin() else showNotice()
     }
 
+    override fun onStart() {
+        super.onStart()
+        visible = true
+        // Android may have ended the page to free memory; see onRenderProcessGone.
+        if (web == null) api?.let(::load)
+    }
+
+    override fun onStop() {
+        visible = false
+        super.onStop()
+    }
+
     override fun onDestroy() {
         MotrixService.forget(observer)
         web?.destroy()
@@ -141,6 +153,10 @@ class MainActivity : Activity() {
     // ── Web interface ───────────────────────────────────────────────────────
 
     private fun load(target: Api) {
+        if (web == null) {
+            message.setText(R.string.status_starting)
+            status.visibility = View.VISIBLE
+        }
         Thread {
             val cookie = runCatching { target.signIn() }
             runOnUiThread {
@@ -163,6 +179,8 @@ class MainActivity : Activity() {
         settings.allowContentAccess = false
         settings.textZoom = 100
         setBackgroundColor(Color.TRANSPARENT)
+        // Lets Android reclaim the page's memory while downloads continue in the background.
+        setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
         // Only the bundled interface is ever loaded here; see shouldOverrideUrlLoading.
         addJavascriptInterface(Bridge(), "MotrixAndroid")
         webViewClient = object : WebViewClient() {
@@ -182,7 +200,7 @@ class MainActivity : Activity() {
                 view.destroy()
                 web = null
                 pageReady = false
-                api?.let(::load)
+                if (visible) api?.let(::load)
                 return true
             }
         }
@@ -319,6 +337,10 @@ class MainActivity : Activity() {
             deliver()
         }
 
+        /** The session of the page has ended. */
+        @JavascriptInterface
+        fun signIn() = runOnUiThread { api?.let(::load) }
+
         @JavascriptInterface
         fun notReady() = runOnUiThread { pageReady = false }
 
@@ -390,6 +412,9 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        @Volatile var visible = false
+            private set
+
         const val ACTION_NAVIGATE = "app.motrix.android.NAVIGATE"
         const val EXTRA_PATH = "path"
         private const val REQUEST_STORAGE = 1

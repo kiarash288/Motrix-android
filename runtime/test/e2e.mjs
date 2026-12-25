@@ -1,6 +1,8 @@
 // Runs the packaged Motrix server the way the Android app does: musl loader,
 // Android-like system call filter, Android-like shared storage, no resolv.conf.
 // usage: node e2e.mjs <x86_64|arm64-v8a> [androidfs binary]   after runtime/build.mjs
+// ROUTE=<gateway>,<address> tests port mapping with a router on that network.
+// CLOSE=1 also waits a minute for "Close Motrix after all downloads finish".
 // arm64-v8a on a PC needs qemu-user with binfmt and runs without the filter.
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
@@ -91,12 +93,18 @@ const env = {
   MOTRIX_DEFAULT_SAVE_DIR: saveDir, MOTRIX_ALLOWED_SAVE_DIRS: shared,
   MOTRIX_RENDERER_DIR: `${app}/dist/renderer-web`, MOTRIX_BUILTIN_PLUGIN_DIR: `${app}/builtin-plugins`,
   MOTRIX_OPERATOR_TOKEN: token, MOTRIX_HOST_LANGUAGE: 'fa', PORT: String(PORT),
+  MOTRIX_MDXP_PORT: '16801', MOTRIX_REMOTE_EXTENSION_ENABLED: 'true',
+  MOTRIX_REMOTE_EXTENSION_PUBLIC_URL: 'ws://127.0.0.1:16801', MOTRIX_ALLOW_INSECURE_OPERATOR_HTTP: 'true',
   MOTRIX_ANDROID_DNS: `127.0.0.1:${dnsServer.address().port}`,
   MOTRIX_ANDROID_LOADER: loader, MOTRIX_ANDROID_LIBRARY_PATH: libs, MOTRIX_ANDROID_SHIM: shim,
   MOTRIX_ANDROID_NODE: path.join(work, 'bin/node'), MOTRIX_ANDROID_NODE_BINARY: native('libnode.so'),
   MOTRIX_ANDROID_WATCH_STDIN: '1', PYTHONPATH: process.env.PYTHONPATH ?? '',
 }
 fs.symlinkSync(native('liblauncher.so'), path.join(work, 'bin/node'))
+const [gateway, address] = process.env.ROUTE?.split(',') ?? []
+env.MOTRIX_ANDROID_NETWORK_FILE = path.join(work, 'network.json')
+const proxy = { protocol: 'http', host: '10.0.0.9', port: 3128, bypass: ['*.local'] }
+fs.writeFileSync(env.MOTRIX_ANDROID_NETWORK_FILE, JSON.stringify({ interfaces: {}, proxy, ...(gateway && { route: { gateway, address } }) }))
 const log = fs.openSync(path.join(work, 'server.log'), 'w')
 const [command, ...args] = [
   ...filter, loader, '--library-path', libs, '--preload', shim,
@@ -157,6 +165,24 @@ const torrent = async () => {
     tracker.close()
   }
 }
+// What the app hears from the server.
+const heard = []
+const hear = (channel) => heard.filter((e) => e.channel === channel).map((e) => e.args[0])
+const listen = () => new Promise((resolve, reject) => {
+  const socket = new WebSocket(`${origin.replace('http', 'ws')}/rpc/events`, { headers: { authorization: `Bearer ${token}`, origin } })
+  socket.onmessage = ({ data }) => heard.push(JSON.parse(data))
+  socket.onopen = resolve
+  socket.onerror = () => reject(new Error('event connection failed'))
+})
+const add = async (url) => {
+  const before = new Set((await rpc('query', 'listTasks')).map((t) => t.id))
+  const made = await rpc('command', 'createTask', { type: 'http', uris: [url], saveDir })
+  if (process.env.VERBOSE) console.log(JSON.stringify(made).slice(0, 600))
+  return until('download', async () => {
+    const task = (await rpc('query', 'listTasks')).find((t) => !before.has(t.id))
+    return ['completed', 'error'].includes(task?.status) && task
+  })
+}
 try {
   const started = Date.now()
   const health = await until('server', async () => {
@@ -164,17 +190,10 @@ try {
     return h.engine?.state === 'ready' && h
   })
   check('server and engine start', health.ok, `${Date.now() - started} ms`)
+  await listen()
   const url = `http://files.test:${files.address().port}/sample.bin`
   for (const round of [1, 2]) {
-    const before = new Set((await rpc('query', 'listTasks')).map?.((t) => t.id) ?? [])
-    const made = await rpc('command', 'createTask', { type: 'http', uris: [url], saveDir })
-    if (process.env.VERBOSE) console.log(JSON.stringify(made).slice(0, 600))
-    const done = await until(`download ${round}`, async () => {
-      const list = await rpc('query', 'listTasks')
-      const tasks = Array.isArray(list) ? list : list.tasks
-      const task = tasks.find((t) => !before.has(t.id))
-      return ['completed', 'error'].includes(task?.status) && task
-    })
+    const done = await add(url)
     const hash = (b) => createHash('sha256').update(b).digest('hex')
     const file = done.finalPath || done.diskPath
     check(`download ${round} finishes`, done.status === 'completed' && hash(fs.readFileSync(file)) === hash(body), `${path.basename(file ?? '')} ${done.errorMessage ?? ''}`)
@@ -183,11 +202,52 @@ try {
   await rpc('command', 'updateSettings', { engine: { dnsMode: 'engine' }, app: { checkForUpdatesOnLaunch: false } })
   const after = await rpc('query', 'getSettings')
   check('settings from the app are kept', after.engine.dnsMode === 'engine' && after.app.language === before.app.language && Number.isInteger(after.engine.listenPort) && typeof after.nat?.enabled === 'boolean')
+  // Notifications: the phone hears of every download and which ones to show.
+  const notice = (n) => until(`notification ${n}`, async () => hear('event:androidNotification').filter((x) => x.kind === 'task-complete')[n - 1])
+  const shown = (await notice(1)).show && (await notice(2)).show
+  await rpc('command', 'updateSettings', { app: { notifyOnComplete: true, notifyInAppOnComplete: false } })
+  await add(url)
+  const phoneOnly = (await notice(3)).show
+  await rpc('command', 'updateSettings', { app: { notifyOnComplete: false, notifyInAppOnComplete: true } })
+  await add(url)
+  check('notifications follow the settings', shown && phoneOnly && (await notice(4)).show === false)
+  await rpc('command', 'updateSettings', { app: { notifyOnComplete: true } })
+  check('proxy of the phone', JSON.stringify(await rpc('query', 'getSystemProxy')) === JSON.stringify(proxy))
+  const update = await rpc('command', 'installBuiltinUpdate', { pluginId: 'motrix.url-resolver' }).catch((e) => e.message)
+  check('built-in plugins can be updated', Boolean(update.networkError) || /builtin_entry_missing/.test(update), JSON.stringify(update))
   if (abi === 'x86_64') await torrent()
+  const nat = await rpc('query', 'getNatStatus')
+  check('port mapping reports its state', typeof nat?.state === 'string', nat?.state)
+  if (gateway) {
+    const { activeMappings } = await until('port mapping', async () => {
+      const status = await rpc('query', 'getNatStatus')
+      return status.activeMappings.length === 2 && status
+    })
+    check('router opens both ports', true, activeMappings.map((m) => `${m.protocol} ${m.externalPort}`).join(', '))
+  }
+  const ytdlp = await rpc('query', 'getYtdlpInstallStatus')
+  check('yt-dlp can be installed', ytdlp.supported === true)
+  // What the browser extension asks first: on this phone, from a computer, and through a name of someone else.
+  const discovery = (host) => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: 16801, path: '/discovery', headers: { host } }, (res) => resolve(res.resume().statusCode)).on('error', reject)
+  })
+  const answers = await Promise.all(['127.0.0.1:16801', '192.168.1.50:16801', 'files.test:16801'].map(discovery))
+  check('browser extensions find Motrix by address only', answers.join() === '200,200,403', answers.join())
   if (process.env.UI) {
     // The page inside the app: node ui.mjs with a stand-in for the phone.
     const ui = spawn(process.execPath, [path.join(here, 'ui.mjs'), origin, token, url], { stdio: 'inherit' })
     check('interface', (await new Promise((r) => ui.on('exit', r))) === 0)
+  }
+  // Close when finished: counts down after a new download, and can be stopped.
+  const completion = (enabled) => rpc('command', 'setCompletionShutdown', { enabled })
+  const chosen = await completion(true)
+  await add(url)
+  const closing = await until('countdown', async () => hear('event:completionShutdownChanged').find((x) => x.phase === 'countdown'))
+  if (process.env.CLOSE) {
+    const end = await Promise.race([exited, sleep(75000)])
+    check('closes a minute after the last download', end?.code === 0, JSON.stringify(end))
+  } else {
+    check('closing after downloads can be stopped', ['waiting', 'countdown'].includes(chosen.phase) && closing.deadline > Date.now() && (await completion(false)).phase === 'off')
   }
   check('no temporary files stay', fs.readdirSync(saveDir).every((f) => /^sample/.test(f)), fs.readdirSync(saveDir).join(' '))
 } catch (error) {

@@ -4,6 +4,8 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.media.MediaScannerConnection
@@ -15,6 +17,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.text.format.Formatter
 import android.util.Log
+import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetAddress
@@ -36,8 +39,6 @@ class MotrixService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private val work = Executors.newSingleThreadExecutor()
-    private val ports = Executors.newSingleThreadExecutor()
-    private val mapper = PortMapper()
     private lateinit var prefs: Prefs
     private lateinit var texts: Texts
     private lateinit var runtime: Runtime
@@ -52,6 +53,9 @@ class MotrixService : Service() {
     @Volatile private var process: Process? = null
     @Volatile private var events: Socket? = null
     private var stats: JSONObject? = null
+    /** Progress of "Close Motrix after all downloads finish". */
+    private var closing: JSONObject? = null
+    private var askingToQuit = false
     private var lastStatus = 0L
     private var statusPending = false
 
@@ -62,7 +66,7 @@ class MotrixService : Service() {
         prefs = Prefs(this)
         texts = Texts(this)
         runtime = Runtime(this)
-        network = NetworkMonitor(this, runtime.networkFile) { onNetworkChange() }
+        network = NetworkMonitor(this, runtime.networkFile)
         wakeLock = system<PowerManager>()
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "motrix:downloads").apply { setReferenceCounted(false) }
         val wifi = applicationContext.system<WifiManager>()
@@ -74,9 +78,19 @@ class MotrixService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(STATUS_ID, statusNotification())
         when (intent?.action) {
-            ACTION_QUIT -> {
-                quit()
-                return START_NOT_STICKY
+            ACTION_QUIT -> requestQuit()
+            ACTION_KEEP_OPEN -> {
+                askingToQuit = false
+                showStatus()
+                command("setCompletionShutdown", JSONObject().put("enabled", false))
+            }
+            ACTION_ANSWER_PAIRING -> {
+                system<NotificationManager>().cancel(intent.getStringExtra(EXTRA_KEY), NOTICE_ID)
+                command("bridge:resolvePair", JSONObject(intent.getStringExtra(EXTRA_VALUE)!!))
+            }
+            ACTION_COPY -> {
+                system<ClipboardManager>().setPrimaryClip(ClipData.newPlainText("Motrix", intent.getStringExtra(EXTRA_VALUE)))
+                Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show()
             }
             ACTION_PAUSE_ALL -> command("pauseAllTasks")
             ACTION_RESUME_ALL -> command("resumeAllTasks")
@@ -84,7 +98,6 @@ class MotrixService : Service() {
                 restarting = true
                 process?.destroy()
             }
-            ACTION_PORTS -> refreshPorts(forget = false)
         }
         if (supervisor == null) {
             stopping = false
@@ -96,6 +109,21 @@ class MotrixService : Service() {
     override fun onDestroy() {
         quit()
         super.onDestroy()
+    }
+
+    /** Asks first when downloads are running, unless the user turned that off. */
+    private fun requestQuit() {
+        val ready = state as? State.Ready
+        if (ready == null || askingToQuit || activeTasks() == 0) return quit()
+        work.execute {
+            val ask = runCatching {
+                (ready.api.query("getSettings") as JSONObject).getJSONObject("app").getBoolean("warnBeforeQuit")
+            }.getOrDefault(false)
+            main.post {
+                askingToQuit = ask
+                if (ask) showStatus() else quit()
+            }
+        }
     }
 
     private fun quit() {
@@ -118,9 +146,9 @@ class MotrixService : Service() {
         }
     }
 
-    private fun command(name: String) {
+    private fun command(name: String, vararg args: Any?) {
         val ready = state as? State.Ready ?: return
-        work.execute { runCatching { ready.api.command(name) }.onFailure { Log.w(TAG, name, it) } }
+        work.execute { runCatching { ready.api.command(name, *args) }.onFailure { Log.w(TAG, name, it) } }
     }
 
     // ── Server process ──────────────────────────────────────────────────────
@@ -154,7 +182,6 @@ class MotrixService : Service() {
         } finally {
             network.stop()
             dns.stop()
-            runCatching { ports.submit { mapper.unmap() }.get(6, TimeUnit.SECONDS) }
             if (stopping) publish(State.Stopped)
             main.post { supervisor = null }
             finish()
@@ -176,11 +203,12 @@ class MotrixService : Service() {
         }
         configure(api)
         publish(State.Ready(api))
-        refreshPorts(forget = true)
         val listener = Thread({ listen(api, server) }, "motrix-events").also { it.start() }
         val code = server.waitFor()
         runCatching { events?.close() }
         listener.join(2_000)
+        // The server only ends by itself without an error to close Motrix after the last download.
+        if (code == 0 && !restarting) stopping = true
         if (!stopping && !restarting) error("server ended with code $code")
     }
 
@@ -216,7 +244,8 @@ class MotrixService : Service() {
     private fun listen(api: Api, server: Process) {
         while (server.isAlive && !stopping) {
             try {
-                (api.query("getStats") as? JSONObject)?.let { onStats(it) }
+                (api.query("getStats") as? JSONObject)?.let(::onStats)
+                (api.query("getCompletionShutdown") as? JSONObject)?.let(::onClosing)
                 api.listen({ events = it }) { channel, args -> onEvent(api, channel, args) }
             } catch (error: Exception) {
                 if (server.isAlive && !stopping) Log.w(TAG, "events", error)
@@ -228,23 +257,40 @@ class MotrixService : Service() {
     private fun onEvent(api: Api, channel: String, args: JSONArray) {
         when (channel) {
             "event:statsUpdated" -> args.optJSONObject(0)?.let(::onStats)
-            "event:notificationAdded" -> args.optJSONObject(0)?.let { notice ->
+            "event:completionShutdownChanged" -> args.optJSONObject(0)?.let(::onClosing)
+            "event:androidNotification" -> args.optJSONObject(0)?.let { notice ->
                 work.execute { runCatching { onNotification(api, notice) }.onFailure { Log.w(TAG, "notification", it) } }
             }
-            "event:settingsChanged" -> refreshPorts(forget = false)
+            "bridge:pairRequested" -> args.optJSONObject(0)?.let(::onPairRequest)
+            "bridge:pairRequestSettled", "bridge:pairRequestExpired" ->
+                system<NotificationManager>().cancel(args.optJSONObject(0)?.optString("key"), NOTICE_ID)
         }
     }
 
     private fun onStats(next: JSONObject) {
         main.post {
             stats = next
-            if (next.optInt("activeTasks") > 0) holdLocks() else releaseLocks()
+            updateLocks()
             val wait = lastStatus + STATUS_INTERVAL - SystemClock.elapsedRealtime()
             if (statusPending) return@post
             statusPending = true
             main.postDelayed(::showStatus, wait.coerceAtLeast(0))
         }
     }
+
+    private fun onClosing(next: JSONObject) {
+        main.post {
+            closing = next
+            updateLocks()
+            showStatus()
+        }
+    }
+
+    private fun activeTasks() = stats?.optInt("activeTasks") ?: 0
+
+    private fun closingSoon() = closing?.optString("phase") in setOf("countdown", "preparing")
+
+    private fun updateLocks() = if (activeTasks() > 0 || closingSoon()) holdLocks() else releaseLocks()
 
     private fun showStatus() {
         statusPending = false
@@ -265,10 +311,17 @@ class MotrixService : Service() {
     }
 
     private fun onNotification(api: Api, notice: JSONObject) {
+        val taskId = if (notice.isNull("taskId")) null else notice.optString("taskId")
+        val kind = notice.optString("kind")
+        val done = kind == "task-complete"
+        val path = if (done && taskId != null) (api.query("getTaskDetail", taskId) as? JSONObject)?.optString("finalPath").orEmpty() else ""
+        // Lets the gallery and music apps see the file.
+        if (path.isNotEmpty()) MediaScannerConnection.scanFile(this, arrayOf(path), null, null)
+        // The page itself shows problems of the app while it is open.
+        if (!notice.optBoolean("show", true) || (!done && kind != "task-error" && MainActivity.visible)) return
+
         val title = texts.get(notice.optString("titleKey"), notice.optJSONObject("titleParams")) ?: return
         val body = if (notice.isNull("bodyKey")) null else texts.get(notice.optString("bodyKey"), notice.optJSONObject("bodyParams"))
-        val taskId = if (notice.isNull("taskId")) null else notice.optString("taskId")
-        val done = notice.optString("kind") == "task-complete"
         val builder = Notification.Builder(this, if (done) MotrixApp.CHANNEL_DONE else MotrixApp.CHANNEL_ERROR)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(getColor(R.color.accent))
@@ -276,52 +329,58 @@ class MotrixService : Service() {
             .setAutoCancel(true)
             .setContentIntent(open(if (taskId == null) "/notifications" else "/downloads/all?task=$taskId"))
         if (body != null) builder.setContentText(body).setStyle(Notification.BigTextStyle().bigText(body))
-        if (done && taskId != null) {
-            val task = api.query("getTaskDetail", taskId) as? JSONObject
-            val path = task?.optString("finalPath").orEmpty()
-            if (path.isNotEmpty()) {
-                // Lets the gallery and music apps see the file.
-                MediaScannerConnection.scanFile(this, arrayOf(path), null, null)
-                Files.viewIntent(this, path)?.let { view ->
-                    val open = PendingIntent.getActivity(this, taskId.hashCode(), view, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-                    builder.addAction(Notification.Action.Builder(null, getString(R.string.open_file), open).build())
-                }
+        if (path.isNotEmpty()) {
+            Files.viewIntent(this, path)?.let { view ->
+                val open = PendingIntent.getActivity(this, path.hashCode(), view, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                builder.addAction(Notification.Action.Builder(null, getString(R.string.open_file), open).build())
             }
         }
         system<NotificationManager>().notify(notice.optString("id"), NOTICE_ID, builder.build())
     }
 
-    // ── Router ports ────────────────────────────────────────────────────────
-
-    private fun onNetworkChange() {
-        if (state is State.Ready) refreshPorts(forget = true)
-    }
-
-    private val renewPorts = Runnable { refreshPorts(forget = false) }
-
-    private fun refreshPorts(forget: Boolean) {
-        val api = (state as? State.Ready)?.api ?: return
-        if (ports.isShutdown) return
-        ports.execute {
-            runCatching {
-                if (forget) mapper.reset()
-                val settings = api.query("getSettings") as JSONObject
-                val phone = network.lanAddress
-                val wanted = prefs.portMapping && settings.optJSONObject("nat")?.optBoolean("enabled", true) != false
-                if (phone == null || !wanted) {
-                    if (!forget) mapper.unmap()
-                    return@runCatching
-                }
-                val engine = settings.getJSONObject("engine")
-                val list = mutableListOf(PortMapper.Port(engine.getInt("listenPort"), udp = false))
-                if (engine.optBoolean("dhtEnabled", true)) list += PortMapper.Port(engine.getInt("dhtListenPort"), udp = true)
-                multicastLock.acquire()
-                portsOpen = mapper.map(phone, network.gateway, list)
-                main.removeCallbacks(renewPorts)
-                main.postDelayed(renewPorts, PortMapper.LEASE_SECONDS * 500L)
-            }.onFailure { Log.w(TAG, "ports", it) }
+    /** A browser extension or another program asks to connect. The page shows this itself while it is open. */
+    private fun onPairRequest(request: JSONObject) {
+        if (MainActivity.visible) return
+        val answer = JSONObject().put("kind", request.getString("kind"))
+        val builder = Notification.Builder(this, MotrixApp.CHANNEL_PAIRING)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setColor(getColor(R.color.accent))
+            .setAutoCancel(true)
+            .setTimeoutAfter(PAIRING_TIME)
+            .setContentIntent(open(null))
+        val key: String
+        val body: String
+        if (request.getString("kind") == "cli") {
+            val id = request.getString("requestId")
+            key = "cli:$id"
+            answer.put("requestId", id)
+            body = texts.get("pairing.cli.code", JSONObject().put("code", request.getString("userCode"))).orEmpty()
+            builder.setContentTitle(texts.get("pairing.cli.title", JSONObject().put("name", request.getString("clientName"))))
+                .addAction(answerPairing(key, answer.put("decision", "allow"), "pairing.cli.allow"))
+                .addAction(answerPairing(key, answer.put("decision", "deny"), "pairing.cli.deny"))
+        } else {
+            val browser = request.getString("browser")
+            for (name in listOf("browser", "extensionId", "pairingNonce")) answer.put(name, request.getString(name))
+            key = "$browser:${request.getString("extensionId")}:${request.getString("pairingNonce")}"
+            val code = request.getString("code")
+            val identity = request.getString("identity").removeSuffix("-non-official")
+            val name = when (browser) {
+                "firefox" -> "Firefox"
+                "safari" -> "Safari"
+                else -> "Chrome / Edge"
+            }
+            body = listOf("title", "identityLabel.$identity", "pairCodeHint")
+                .mapNotNull { texts.get("pairing.browser.$it", JSONObject().put("browser", name)) }.joinToString("\n")
+            builder.setContentTitle("${texts.get("pairing.browser.pairCode")}: $code")
+                .addAction(action(ACTION_COPY, texts.get("pairing.browser.copyCode").orEmpty(), key, code))
+                .addAction(answerPairing(key, answer, "pairing.browser.deny"))
         }
+        builder.setContentText(body).setStyle(Notification.BigTextStyle().bigText(body))
+        system<NotificationManager>().notify(key, NOTICE_ID, builder.build())
     }
+
+    private fun answerPairing(key: String, answer: JSONObject, label: String) =
+        action(ACTION_ANSWER_PAIRING, texts.get(label).orEmpty(), key, answer.toString())
 
     // ── Notification ────────────────────────────────────────────────────────
 
@@ -330,15 +389,16 @@ class MotrixService : Service() {
         return PendingIntent.getActivity(this, path.hashCode(), intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
-    private fun action(name: String, label: Int): Notification.Action {
-        val intent = Intent(this, MotrixService::class.java).setAction(name)
-        val pending = PendingIntent.getService(this, name.hashCode(), intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        return Notification.Action.Builder(null, getString(label), pending).build()
+    private fun action(name: String, label: String, key: String? = null, value: String? = null): Notification.Action {
+        val intent = Intent(this, MotrixService::class.java).setAction(name).putExtra(EXTRA_KEY, key).putExtra(EXTRA_VALUE, value)
+        val request = listOf(name, key, value).hashCode()
+        val pending = PendingIntent.getService(this, request, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Action.Builder(null, label, pending).build()
     }
 
     private fun statusNotification(): Notification {
         val current = stats
-        val active = current?.optInt("activeTasks") ?: 0
+        val active = activeTasks()
         val waiting = current?.optInt("waitingTasks") ?: 0
         val builder = Notification.Builder(this, MotrixApp.CHANNEL_STATUS)
             .setSmallIcon(R.drawable.ic_notification)
@@ -348,6 +408,19 @@ class MotrixService : Service() {
             .setShowWhen(false)
             .setCategory(Notification.CATEGORY_SERVICE)
             .setContentIntent(open(null))
+        val quitAction = action(ACTION_QUIT, getString(R.string.quit))
+        val stayAction = action(ACTION_KEEP_OPEN, getString(R.string.cancel))
+        if (askingToQuit) {
+            return builder.setContentTitle(texts.get("quit.confirm.message_other", JSONObject().put("count", active)))
+                .setContentText(texts.get("quit.confirm.detail"))
+                .addAction(quitAction).addAction(stayAction).build()
+        }
+        if (closingSoon()) {
+            // Android counts the seconds down to the time in "when".
+            return builder.setContentTitle(getString(R.string.closing))
+                .setShowWhen(true).setWhen(closing?.optLong("deadline") ?: 0).setUsesChronometer(true).setChronometerCountDown(true)
+                .addAction(stayAction).addAction(quitAction).build()
+        }
         if (current == null || state !is State.Ready) {
             builder.setContentTitle(getString(if (state is State.Ready) R.string.status_idle else R.string.status_starting))
         } else {
@@ -355,9 +428,9 @@ class MotrixService : Service() {
             val up = Formatter.formatShortFileSize(this, current.optLong("totalUploadSpeed"))
             builder.setContentTitle(if (active > 0) getString(R.string.status_speed, down, up) else getString(R.string.status_idle))
             if (active + waiting > 0) builder.setContentText(getString(R.string.status_tasks, active, waiting))
-            builder.addAction(if (active > 0) action(ACTION_PAUSE_ALL, R.string.pause_all) else action(ACTION_RESUME_ALL, R.string.resume_all))
+            builder.addAction(if (active > 0) action(ACTION_PAUSE_ALL, getString(R.string.pause_all)) else action(ACTION_RESUME_ALL, getString(R.string.resume_all)))
         }
-        return builder.addAction(action(ACTION_QUIT, R.string.quit)).build()
+        return builder.addAction(quitAction).build()
     }
 
     companion object {
@@ -365,18 +438,19 @@ class MotrixService : Service() {
         private const val STATUS_ID = 1
         private const val NOTICE_ID = 2
         private const val STATUS_INTERVAL = 2_000L
+        private const val PAIRING_TIME = 10 * 60_000L
         private const val FIRST_PORT = 18700
+        private const val EXTRA_KEY = "key"
+        private const val EXTRA_VALUE = "value"
         const val ACTION_QUIT = "app.motrix.android.QUIT"
+        const val ACTION_KEEP_OPEN = "app.motrix.android.KEEP_OPEN"
         const val ACTION_RESTART = "app.motrix.android.RESTART"
-        const val ACTION_PORTS = "app.motrix.android.PORTS"
+        const val ACTION_ANSWER_PAIRING = "app.motrix.android.ANSWER_PAIRING"
+        const val ACTION_COPY = "app.motrix.android.COPY"
         const val ACTION_PAUSE_ALL = "app.motrix.android.PAUSE_ALL"
         const val ACTION_RESUME_ALL = "app.motrix.android.RESUME_ALL"
 
         @Volatile var state: State = State.Stopped
-            private set
-
-        /** Whether the router opened the BitTorrent ports at the last attempt. */
-        @Volatile var portsOpen = false
             private set
 
         private val listeners = CopyOnWriteArraySet<(State) -> Unit>()

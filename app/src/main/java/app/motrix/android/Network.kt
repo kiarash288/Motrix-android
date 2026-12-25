@@ -20,17 +20,10 @@ import java.net.InetSocketAddress
 import java.util.concurrent.Executors
 
 /** Follows the active network and writes its addresses down for the server. */
-class NetworkMonitor(context: Context, private val file: File, private val onChange: (NetworkMonitor) -> Unit) {
+class NetworkMonitor(context: Context, private val file: File) {
     private val manager = context.system<ConnectivityManager>()
 
     @Volatile var dnsServers: List<InetAddress> = emptyList()
-        private set
-
-    @Volatile var gateway: Inet4Address? = null
-        private set
-
-    /** The phone's address on a Wi-Fi or cable network, or null. */
-    @Volatile var lanAddress: Inet4Address? = null
         private set
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
@@ -38,9 +31,7 @@ class NetworkMonitor(context: Context, private val file: File, private val onCha
 
         override fun onLost(network: Network) {
             dnsServers = emptyList()
-            gateway = null
-            lanAddress = null
-            onChange(this@NetworkMonitor)
+            write(JSONObject())
         }
     }
 
@@ -57,13 +48,6 @@ class NetworkMonitor(context: Context, private val file: File, private val onCha
 
     private fun update(network: Network, properties: LinkProperties) {
         dnsServers = properties.dnsServers
-        gateway = properties.routes.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address && !it.gateway!!.isAnyLocalAddress }
-            ?.gateway as Inet4Address?
-        val local = manager.getNetworkCapabilities(network)?.let {
-            it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || it.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-        } ?: false
-        lanAddress = if (local) properties.linkAddresses.map { it.address }.filterIsInstance<Inet4Address>().firstOrNull() else null
-
         val addresses = JSONArray()
         for (link in properties.linkAddresses) {
             val host = link.address.hostAddress?.substringBefore('%') ?: continue
@@ -75,13 +59,32 @@ class NetworkMonitor(context: Context, private val file: File, private val onCha
             )
         }
         val name = properties.interfaceName ?: "net0"
-        val text = JSONObject().put("interfaces", JSONObject().put(name, addresses)).toString()
+        val state = JSONObject().put("interfaces", JSONObject().put(name, addresses))
+        // Port mapping needs the home router, which mobile data does not have.
+        val gateway = properties.routes.mapNotNull { route -> route.gateway.takeIf { route.isDefaultRoute } }
+            .firstOrNull { it is Inet4Address && !it.isAnyLocalAddress }
+        val phone = Lan.address(manager, network)
+        if (gateway != null && phone != null) {
+            state.put("route", JSONObject().put("gateway", gateway.hostAddress).put("address", phone))
+        }
+        // From the Wi-Fi settings or a VPN app, for "Import from system".
+        val proxy = properties.httpProxy
+        if (proxy != null && proxy.port > 0 && !proxy.host.isNullOrEmpty()) {
+            state.put(
+                "proxy",
+                JSONObject().put("protocol", "http").put("host", proxy.host).put("port", proxy.port)
+                    .put("bypass", JSONArray(proxy.exclusionList.toList())),
+            )
+        }
+        write(state)
+    }
+
+    private fun write(state: JSONObject) {
         runCatching {
             val next = File(file.path + ".new")
-            next.writeText(text)
+            next.writeText(state.toString())
             next.renameTo(file)
         }
-        onChange(this)
     }
 }
 
@@ -175,10 +178,13 @@ object Lan {
     @Suppress("DEPRECATION")
     fun address(context: Context): String? {
         val manager = context.system<ConnectivityManager>()
-        return manager.allNetworks.firstNotNullOfOrNull { network ->
-            val type = manager.getNetworkCapabilities(network)
-            if (type?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true && type?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) != true) null
-            else manager.getLinkProperties(network)?.linkAddresses?.map { it.address }?.filterIsInstance<Inet4Address>()?.firstOrNull()?.hostAddress
-        }
+        return manager.allNetworks.firstNotNullOfOrNull { address(manager, it) }
+    }
+
+    /** Null for mobile data and VPNs. */
+    fun address(manager: ConnectivityManager, network: Network): String? {
+        val type = manager.getNetworkCapabilities(network) ?: return null
+        if (!type.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !type.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return null
+        return manager.getLinkProperties(network)?.linkAddresses?.map { it.address }?.filterIsInstance<Inet4Address>()?.firstOrNull()?.hostAddress
     }
 }

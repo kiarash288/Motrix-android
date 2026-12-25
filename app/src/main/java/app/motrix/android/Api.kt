@@ -42,7 +42,7 @@ class Api(private val port: Int, private val token: String) {
     }
 
     private fun rpc(kind: String, name: String, args: List<Any?>): Any? {
-        val channel = URLEncoder.encode("$kind:$name", "UTF-8")
+        val channel = URLEncoder.encode(if (':' in name) name else "$kind:$name", "UTF-8")
         val connection = request("/rpc/$kind/$channel", JSONObject().put("args", JSONArray(args)).toString())
         try {
             if (connection.responseCode != 200) {

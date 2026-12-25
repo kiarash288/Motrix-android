@@ -5,12 +5,8 @@
         <Preference android:key="battery" android:title="@string/battery_title" />
     </PreferenceCategory>
     <PreferenceCategory android:title="@string/group_network">
-        <SwitchPreference android:key="port_mapping" android:defaultValue="true" android:title="@string/ports_title" />
         <SwitchPreference android:key="lan_access" android:defaultValue="false" android:title="@string/lan_title" />
         <Preference android:key="password" android:title="@string/password_title" />
-    </PreferenceCategory>
-    <PreferenceCategory android:title="@string/group_video">
-        <Preference android:key="ytdlp" android:title="@string/ytdlp_title" />
     </PreferenceCategory>
     <PreferenceCategory android:title="@string/group_about">
         <Preference android:key="log" android:title="@string/log_title" android:summary="@string/log_summary" />

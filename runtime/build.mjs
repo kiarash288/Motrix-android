@@ -1,7 +1,10 @@
 // Collects the native programs and the Motrix server that go into the APK.
 //   node runtime/build.mjs [abi ...]        (default: arm64-v8a)
-// Needs: git, tar, zip, cargo with the musl targets, python3 with ziglang,
-// and an llvm-strip. Output goes to app/build/runtime, which Gradle packages.
+// The programs come from the official server image. The server and the web
+// interface are built from the same release's source with the patches in
+// runtime/patches, which add what upstream only offers in the desktop app.
+// Needs: git, tar, zip, corepack, cargo with the musl targets, python3 with
+// ziglang, and an llvm-strip. Output goes to app/build/runtime for Gradle.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
@@ -56,13 +59,44 @@ async function unpackImage(abi) {
   return root
 }
 
-// ── Motrix source: the file publisher and notification texts ────────────────
+// ── Motrix source: server, web interface, file publisher and texts ──────────
 const source = path.join(cache, `motrix-${lock.motrix.version}`)
-if (!existsSync(path.join(source, '.patched'))) {
+const patches = readdirSync(path.join(here, 'patches')).sort().map((name) => path.join(here, 'patches', name))
+const features = path.join(here, 'src/android-features.ts')
+const texts = path.join(here, 'src/texts.json')
+const recipe = createHash('sha256').update(lock.motrix.commit)
+for (const file of [...patches, features, texts]) recipe.update(await readFile(file))
+const wantedSource = recipe.digest('hex')
+const sourceStamp = path.join(source, '.recipe')
+if (!existsSync(sourceStamp) || (await readFile(sourceStamp, 'utf8')) !== wantedSource) {
   await rm(source, { recursive: true, force: true })
   run('git', ['clone', '--quiet', '--depth', '1', '--branch', lock.motrix.tag, lock.motrix.repository, source])
-  run('git', ['-C', source, 'apply', path.join(here, 'finalize-fs/android-rename.patch')])
-  await writeFile(path.join(source, '.patched'), '')
+  const commit = execFileSync('git', ['-C', source, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+  if (commit !== lock.motrix.commit) throw new Error(`${lock.motrix.tag} is now ${commit}, not ${lock.motrix.commit}`)
+  run('git', ['-C', source, 'apply', ...patches])
+  await copyFile(features, path.join(source, 'src/server/android-features.ts'))
+  // Texts that speak of a server, and those that upstream has not translated.
+  const changes = JSON.parse(await readFile(texts, 'utf8'))
+  for (const name of readdirSync(path.join(source, 'src/shared/locales'))) {
+    if (!name.endsWith('.json')) continue
+    const file = path.join(source, 'src/shared/locales', name)
+    const locale = JSON.parse(await readFile(file, 'utf8'))
+    for (const [key, text] of Object.entries({ ...changes['en-US'], ...changes[name.slice(0, -5)] })) {
+      const parts = key.split('.')
+      const last = parts.pop()
+      const parent = parts.reduce((level, part) => level?.[part], locale)
+      if (typeof parent?.[last] !== 'string') throw new Error(`${name} has no text ${key}`)
+      parent[last] = text
+    }
+    await writeFile(file, `${JSON.stringify(locale, null, 2)}\n`)
+  }
+  const node = { cwd: source, env: { ...process.env, COREPACK_ENABLE_DOWNLOAD_PROMPT: '0' } }
+  run('corepack', ['pnpm', 'install', '--frozen-lockfile', '--ignore-scripts', '--reporter=silent'], node)
+  run('corepack', ['pnpm', 'exec', 'tsc', '--noEmit'], node)
+  for (const config of ['vite.server.config.ts', 'vite.renderer.web.config.ts']) {
+    run('corepack', ['pnpm', 'exec', 'vite', 'build', '--logLevel', 'error', '--config', config], node)
+  }
+  await writeFile(sourceStamp, wantedSource)
 }
 
 function findStrip() {
@@ -107,17 +141,19 @@ for (const abi of abis) {
   compile('libshim.so', 'shim.c', '-shared', '-fPIC')
   compile('liblauncher.so', 'launcher.c', '-static')
   const crate = path.join(source, 'packages/finalize-fs')
+  const crateOutput = path.join(cache, 'cargo')
   run('cargo', ['build', '--release', '--locked', '--target', target.rust], {
     cwd: crate,
-    env: { ...process.env, RUSTFLAGS: '-C linker=rust-lld -C link-arg=-zmax-page-size=65536' },
+    env: { ...process.env, CARGO_TARGET_DIR: crateOutput, RUSTFLAGS: '-C linker=rust-lld -C link-arg=-zmax-page-size=65536' },
   })
-  await put(path.join(crate, 'target', target.rust, 'release/motrix-finalize-fs'), 'libfinalizefs.so')
+  await put(path.join(crateOutput, target.rust, 'release/motrix-finalize-fs'), 'libfinalizefs.so')
   app ??= path.join(root, 'app')
 }
 
 // ── Server, web interface and plugins ───────────────────────────────────────
 const staged = path.join(output, 'staged')
-await cp(app, staged, { recursive: true, filter: (from) => !/\/app\/bin(\/|$)|\/prebuilds\/|\.md$|\.d\.[cm]?ts$|\.map$/.test(from) || /THIRD_PARTY/.test(from) })
+await cp(app, staged, { recursive: true, filter: (from) => !/\/app\/(bin|dist\/server|dist\/renderer-web)(\/|$)|\/prebuilds\/|\.md$|\.d\.[cm]?ts$|\.map$/.test(from) || /THIRD_PARTY/.test(from) })
+for (const part of ['dist/server', 'dist/renderer-web']) await cp(path.join(source, part), path.join(staged, part), { recursive: true })
 await mkdir(path.join(staged, 'node_modules/better-sqlite3/prebuilds'), { recursive: true })
 await copyFile(path.join(here, 'src/preload.cjs'), path.join(staged, 'preload.cjs'))
 const web = path.join(staged, 'dist/renderer-web')
@@ -127,7 +163,7 @@ const html = await readFile(index, 'utf8')
 if (!html.includes('<head>')) throw new Error('index.html has no <head>')
 await writeFile(index, html.replace('<head>', '<head>\n    <script src="./android-bridge.js"></script>'))
 
-const texts = {}
+const notices = {}
 const flatten = (value, prefix, into) => {
   for (const [key, child] of Object.entries(value)) {
     if (typeof child === 'string') into[`${prefix}${key}`] = child
@@ -137,11 +173,13 @@ const flatten = (value, prefix, into) => {
 }
 const locales = path.join(source, 'src/shared/locales')
 for (const file of readdirSync(locales).filter((name) => name.endsWith('.json'))) {
-  const { notification, errors, onboarding } = JSON.parse(await readFile(path.join(locales, file), 'utf8'))
+  const { notification, errors, onboarding, quit, settings } = JSON.parse(await readFile(path.join(locales, file), 'utf8'))
+  const { browser, cli } = settings.integration
   delete notification.center
-  texts[file.slice(0, -5)] = flatten({ notification, errors: errors ?? {}, disclaimer: onboarding.disclaimer }, '', {})
+  notices[file.slice(0, -5)] = flatten(
+    { notification, errors: errors ?? {}, disclaimer: onboarding.disclaimer, quit, pairing: { browser: browser.pairToast, cli: cli.pairToast } }, '', {})
 }
-await writeFile(path.join(assets, 'notifications.json'), JSON.stringify(texts))
+await writeFile(path.join(assets, 'notifications.json'), JSON.stringify(notices))
 
 run('zip', ['-q', '-r', '-X', '-6', path.join(assets, 'runtime.zip'), '.'], { cwd: staged })
 const id = createHash('sha256').update(await readFile(path.join(assets, 'runtime.zip'))).digest('hex')

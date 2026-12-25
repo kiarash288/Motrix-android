@@ -14,6 +14,7 @@ class MotrixApp : Application() {
                     .apply { setShowBadge(false) },
                 NotificationChannel(CHANNEL_DONE, getString(R.string.channel_done), NotificationManager.IMPORTANCE_DEFAULT),
                 NotificationChannel(CHANNEL_ERROR, getString(R.string.channel_error), NotificationManager.IMPORTANCE_DEFAULT),
+                NotificationChannel(CHANNEL_PAIRING, getString(R.string.channel_pairing), NotificationManager.IMPORTANCE_HIGH),
             ),
         )
     }
@@ -22,6 +23,7 @@ class MotrixApp : Application() {
         const val CHANNEL_STATUS = "status"
         const val CHANNEL_DONE = "done"
         const val CHANNEL_ERROR = "error"
+        const val CHANNEL_PAIRING = "pairing"
     }
 }
 

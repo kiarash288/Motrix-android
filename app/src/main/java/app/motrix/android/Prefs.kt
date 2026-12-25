@@ -12,7 +12,6 @@ class Prefs(context: Context) {
 
     val startOnBoot get() = store.getBoolean(START_ON_BOOT, false)
     val lanAccess get() = store.getBoolean(LAN_ACCESS, false)
-    val portMapping get() = store.getBoolean(PORT_MAPPING, true)
 
     var noticeAccepted: Boolean
         get() = store.getBoolean("notice_accepted", false)
@@ -33,6 +32,5 @@ class Prefs(context: Context) {
     companion object {
         const val START_ON_BOOT = "start_on_boot"
         const val LAN_ACCESS = "lan_access"
-        const val PORT_MAPPING = "port_mapping"
     }
 }

@@ -19,7 +19,7 @@ await context.addInitScript(() => {
   const calls = (window.calls = [])
   const record = (name, answer) => (...args) => (calls.push([name, ...args]), answer)
   window.MotrixAndroid = {
-    ready: record('ready'), notReady: record('notReady'), isDark: () => false,
+    ready: record('ready'), signIn: record('signIn'), notReady: record('notReady'), isDark: () => false,
     openFile: record('openFile', 'ok'), openFolder: record('openFolder', 'ok'), openExternal: record('openExternal'),
     readClipboard: () => 'https://clip.test/a.zip', writeClipboard: record('writeClipboard'), saveFile: record('saveFile'),
     phoneCard: () => JSON.stringify({ title: 'تنظیمات گوشی', description: 'پس‌زمینه، شروع خودکار' }),
@@ -116,6 +116,44 @@ await step('phone card in settings', async () => {
   await page.locator('[data-android-card]').click()
   expect((await calls('openPhoneSettings')).length === 1 && /settings/.test(page.url()), page.url())
 })
+await step('settings that upstream only has on computers', async () => {
+  await send('navigate', { path: '/settings/integration' })
+  await page.getByRole('button', { name: /yt-dlp/ }).first().waitFor()
+  const open = async (card) => {
+    await back()
+    await dialog.waitFor({ state: 'hidden' })
+    await send('navigate', { path: `/settings/${card}` })
+    await dialog.waitFor()
+  }
+  await open('network')
+  await page.getByRole('switch', { name: 'فعال کردن نگاشت درگاه' }).waitFor()
+  await open('general')
+  await page.getByRole('switch', { name: 'تأیید پیش از خروج' }).waitFor()
+  await page.getByRole('combobox').filter({ hasText: 'هر دو' }).first().waitFor()
+  if (shots) {
+    await page.setViewportSize({ width: 392, height: 2600 })
+    for (const card of ['general', 'appearance', 'downloads', 'bittorrent', 'integration', 'network', 'advanced', 'about']) {
+      await open(card)
+      await shot(`settings-${card}`)
+    }
+    await page.setViewportSize({ width: 392, height: 800 })
+  }
+  await back()
+  await dialog.waitFor({ state: 'hidden' })
+})
+await step('close after downloads, in the menu of the list', async () => {
+  await send('navigate', { path: '/downloads/all' })
+  const more = page.locator('[data-slot="downloads-more"]')
+  await more.click()
+  const item = page.getByRole('menuitemcheckbox').or(page.getByRole('menuitem')).filter({ hasText: 'Motrix' }).first()
+  await item.waitFor()
+  await shot('downloads-more')
+  await item.click()
+  await page.locator('[data-slot="downloads-more"][data-active="true"]').waitFor()
+  await more.click()
+  await item.click()
+  await page.locator('[data-slot="downloads-more"][data-active="false"]').waitFor()
+})
 await step('follows the dark theme of the phone', async () => {
   await send('theme', { dark: true })
   await page.waitForFunction(() => document.documentElement.classList.contains('dark'))
@@ -127,6 +165,18 @@ await step('clipboard and external links', async () => {
   expect((await page.evaluate(() => navigator.clipboard.readText())) === 'https://clip.test/a.zip', 'read')
   await page.evaluate(() => { window.open('https://motrix.app/') })
   expect((await calls('openExternal')).length === 1, 'external')
+})
+await step('no way to sign out, and a new sign-in after a week', async () => {
+  await page.locator('[data-slot="motrix-menu-trigger"]').click()
+  await page.getByRole('menuitem').first().waitFor()
+  await shot('menu')
+  const items = await page.getByRole('menuitem').allInnerTexts()
+  await back()
+  await context.clearCookies()
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await page.waitForFunction(() => window.calls.some((c) => c[0] === 'signIn'))
+  expect(!items.some((text) => /خروج/.test(text)), items.join(', '))
+  return items.join(', ')
 })
 // The plugin list comes from the internet, which a test machine may not have.
 const real = problems.filter((p) => !/registry|Failed to load resource|dl\.motrix\.app/i.test(p))

@@ -8,6 +8,7 @@
   // ── Requests that only the phone can answer ──
   const OPEN = 'command:openTaskFile'
   const REVEAL = 'command:revealInFolder'
+  const REVEAL_OUTPUT = 'command:revealPluginOperation'
   const json = (body, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
   const webFetch = window.fetch.bind(window)
@@ -23,6 +24,7 @@
     return task?.finalPath || task?.diskPath || ''
   }
 
+  let signedIn = false
   window.fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : (input.url ?? String(input))
     const channel = /\/rpc\/command\/([^?]+)$/.exec(url)
@@ -36,11 +38,16 @@
       return missing ? json({ error: 'missing' }, 500) : json({ ok: true })
     }
     const response = await webFetch(input, init)
+    if (name === REVEAL_OUTPUT && response.ok) native.openFolder(await response.clone().json())
     if (/\/rpc\/auth\/status$/.test(url) && response.ok) {
       const status = await response.json()
+      // A session ends after a week. The app knows the password.
+      if (signedIn && !status.authed) native.signIn()
+      signedIn = status.authed
       // Shows "Open file" and "Open folder", which the page hides on servers.
       return json({
         ...status,
+        canLogout: false,
         nasCapabilities: { settings: false, torrentPicker: false, clientGateway: false, ...status.nasCapabilities, fileActions: true },
       })
     }

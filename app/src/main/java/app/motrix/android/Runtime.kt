@@ -3,9 +3,11 @@ package app.motrix.android
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Environment
 import android.system.Os
 import java.io.File
+import java.util.Locale
 import java.util.TimeZone
 import java.util.zip.ZipInputStream
 
@@ -22,14 +24,12 @@ class Runtime(private val context: Context) {
 
     val networkFile = File(context.filesDir, "network.json")
     val log = File(context.filesDir, "server.log")
-    val ytDlp = File(home, ".local/bin/yt-dlp")
-    val ytDlpAsset = if (arm) "yt-dlp_musllinux_aarch64" else "yt-dlp_musllinux"
 
     private val loader = File(libraryPath, if (arm) "ld-musl-aarch64.so.1" else "ld-musl-x86_64.so.1")
 
     /** Unpacks the server after an install or update, and renews the links. */
     fun prepare() {
-        for (dir in listOf(libraryPath, bin, data, temp, ytDlp.parentFile!!)) dir.mkdirs()
+        for (dir in listOf(libraryPath, bin, data, temp)) dir.mkdirs()
         val wanted = context.assets.open("runtime.id").bufferedReader().readText().trim()
         val stamp = File(app, ".id")
         if (!stamp.exists() || stamp.readText() != wanted) {
@@ -117,6 +117,11 @@ class Runtime(private val context: Context) {
             put("MOTRIX_BUILTIN_PLUGIN_DIR", File(app, "builtin-plugins").path)
             put("MOTRIX_HOST_LANGUAGE", context.resources.configuration.locales[0].toLanguageTag())
             put("MOTRIX_OPERATOR_TOKEN", prefs.token)
+            // For the Motrix extension in a browser on this phone, or on a computer when "lan" is on.
+            put("MOTRIX_MDXP_PORT", EXTENSION_PORT.toString())
+            put("MOTRIX_REMOTE_EXTENSION_ENABLED", "true")
+            put("MOTRIX_REMOTE_EXTENSION_PUBLIC_URL", "ws://127.0.0.1:$EXTENSION_PORT")
+            put("MOTRIX_ALLOW_INSECURE_OPERATOR_HTTP", "true")
             put("MOTRIX_ANDROID_DNS", "127.0.0.1:$dnsPort")
             put("MOTRIX_ANDROID_NETWORK_FILE", networkFile.path)
             put("MOTRIX_ANDROID_LOADER", loader.path)
@@ -125,6 +130,11 @@ class Runtime(private val context: Context) {
             put("MOTRIX_ANDROID_NODE", File(bin, "node").path)
             put("MOTRIX_ANDROID_NODE_BINARY", File(libs, "libnode.so").path)
             put("MOTRIX_ANDROID_WATCH_STDIN", "1")
+            if (Build.VERSION.SDK_INT >= 31) {
+                // The colour of the wallpaper, for the "System" accent colour.
+                val accent = context.getColor(android.R.color.system_accent1_500) and 0xffffff
+                put("MOTRIX_ANDROID_ACCENT", String.format(Locale.ROOT, "#%06x", accent))
+            }
             if (lan) {
                 put("MOTRIX_ANDROID_LAN", "1")
                 put("MOTRIX_MDXP_HOST", "0.0.0.0")
@@ -134,6 +144,8 @@ class Runtime(private val context: Context) {
     }
 
     companion object {
+        const val EXTENSION_PORT = 16801
+
         fun hasStorageAccess(context: Context) =
             context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 

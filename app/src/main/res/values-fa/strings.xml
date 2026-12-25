@@ -3,6 +3,7 @@
     <string name="channel_status">سرعت و وضعیت</string>
     <string name="channel_done">دانلودهای تمام‌شده</string>
     <string name="channel_error">خطاها</string>
+    <string name="channel_pairing">درخواست‌های اتصال</string>
     <string name="status_starting">در حال راه‌اندازی Motrix…</string>
     <string name="status_failed">Motrix اجرا نشد.</string>
     <string name="status_idle">دانلود فعالی نیست</string>
@@ -11,6 +12,8 @@
     <string name="pause_all">توقف همه</string>
     <string name="resume_all">ادامهٔ همه</string>
     <string name="quit">خروج</string>
+    <string name="cancel">لغو</string>
+    <string name="closing">Motrix به‌زودی بسته می‌شود</string>
     <string name="retry">تلاش دوباره</string>
     <string name="no_app">برنامه‌ای برای باز کردن آن روی این گوشی نیست.</string>
     <string name="open_file">باز کردن فایل</string>
@@ -21,7 +24,7 @@
     <string name="file_not_saved">فایل ذخیره نشد.</string>
     <string name="copied">کپی شد</string>
     <string name="phone_settings">تنظیمات گوشی</string>
-    <string name="phone_settings_summary">پس‌زمینه، شروع خودکار، دسترسی از راه دور، ابزار ویدیو</string>
+    <string name="phone_settings_summary">پس‌زمینه، شروع خودکار، دسترسی از دستگاه‌های دیگر</string>
     <string name="group_background">پس‌زمینه</string>
     <string name="boot_title">اجرا هنگام روشن شدن گوشی</string>
     <string name="boot_summary">پس از راه‌اندازی دوباره، دانلودها ادامه پیدا می‌کنند</string>
@@ -31,19 +34,10 @@
     <string name="group_network">شبکه</string>
     <string name="lan_title">دسترسی از دستگاه‌های دیگر</string>
     <string name="lan_summary">کامپیوترِ متصل به همین وای‌فای می‌تواند این Motrix را در مرورگر باز کند. ارتباط رمزگذاری نمی‌شود، پس فقط در شبکهٔ مطمئن روشنش کنید.</string>
-    <string name="lan_address">در مرورگر دستگاهی روی همین شبکه باز کنید: %1$s</string>
+    <string name="lan_address">در مرورگر دستگاهی روی همین شبکه باز کنید: %1$s\nنشانی سرور برای افزونهٔ Motrix در مرورگر رایانه: %2$s</string>
     <string name="lan_no_network">روشن است، اما گوشی به وای‌فای وصل نیست یا Motrix هنوز در حال راه‌اندازی است</string>
     <string name="password_title">رمز برای دستگاه‌های دیگر</string>
     <string name="password_summary">وقتی دسترسی روشن باشد نشان داده می‌شود</string>
-    <string name="ports_title">باز کردن پورت مودم برای تورنت</string>
-    <string name="ports_summary">با UPnP یا NAT-PMP از مودم می‌خواهد تا همتاهای بیشتری وصل شوند. فقط روی وای‌فای.</string>
-    <string name="ports_open">مودم پورت‌ها را باز کرد</string>
-    <string name="group_video">دانلود ویدیو</string>
-    <string name="ytdlp_title">yt-dlp</string>
-    <string name="ytdlp_summary">برای دانلود ویدیو از سایت‌ها لازم است. لمس کنید تا از صفحهٔ رسمی آن در گیت‌هاب دریافت شود (حدود ۳۵ مگابایت).</string>
-    <string name="ytdlp_installed">نصب است. برای به‌روزرسانی لمس کنید.</string>
-    <string name="ytdlp_installing">در حال دریافت… %1$d%%</string>
-    <string name="ytdlp_failed">نصب نشد: %1$s</string>
     <string name="group_about">درباره</string>
     <string name="log_title">اشتراک‌گذاری گزارش برنامه</string>
     <string name="log_summary">برای پیدا کردن علت مشکل. ممکن است آدرس دانلودها در آن باشد.</string>

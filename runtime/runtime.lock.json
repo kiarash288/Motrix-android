@@ -1,5 +1,5 @@
 {
-  "motrix": { "version": "2.7.2", "repository": "https://github.com/agalwood/Motrix", "tag": "v2.7.2" },
+  "motrix": { "version": "2.7.2", "repository": "https://github.com/agalwood/Motrix", "tag": "v2.7.2", "commit": "8c33f39ccba0537f453cffba03ea6341fc6f49b0" },
   "image": "motrixapp/motrix-server",
   "abis": {
     "arm64-v8a": {
