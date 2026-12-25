@@ -3,11 +3,14 @@
 // usage: node e2e.mjs <x86_64|arm64-v8a> [androidfs binary]   after runtime/build.mjs
 // ROUTE=<gateway>,<address> tests port mapping with a router on that network.
 // CLOSE=1 also waits a minute for "Close Motrix after all downloads finish".
+// ANDROID_API=36 uses the filter of a newer Android than 8.0, the strictest.
+// TOOLS=1 also installs yt-dlp and FFmpeg from the internet and saves a video with them.
 // The other processor type needs qemu-user with binfmt and runs without the
 // filter and the torrent.
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import dgram from 'node:dgram'
+import dns from 'node:dns/promises'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -33,33 +36,37 @@ const check = (name, ok, detail = '') => {
   if (!ok) process.exitCode = 1
 }
 
-// A DNS server that knows one name.
+// A DNS server that knows one name, and the internet when the tools come from there.
 const dnsServer = dgram.createSocket('udp4')
-dnsServer.on('message', (q, from) => {
+dnsServer.on('message', async (q, from) => {
   const end = q.indexOf(0, 12) + 5
-  const name = []
-  for (let i = 12; q[i]; i += q[i] + 1) name.push(q.toString('latin1', i + 1, i + 1 + q[i]))
-  const known = name.join('.').toLowerCase() === 'files.test'
-  const answer = known && q.readUInt16BE(end - 4) === 1
+  const labels = []
+  for (let i = 12; q[i]; i += q[i] + 1) labels.push(q.toString('latin1', i + 1, i + 1 + q[i]))
+  const name = labels.join('.').toLowerCase()
+  const address = name === 'files.test' ? '127.0.0.1' : process.env.TOOLS && (await dns.lookup(name, 4).catch(() => null))?.address
+  const answer = address && q.readUInt16BE(end - 4) === 1
   const head = Buffer.from(q.subarray(0, end))
-  head.writeUInt16BE(known ? 0x8180 : 0x8183, 2)
+  head.writeUInt16BE(address ? 0x8180 : 0x8183, 2)
   head.writeUInt16BE(answer ? 1 : 0, 6)
   head.fill(0, 8, 12)
-  const record = Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 1])
+  const record = Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, ...(address || '').split('.').map(Number)])
   dnsServer.send(answer ? Buffer.concat([head, record]) : head, from.port, from.address)
 })
 await new Promise((r) => dnsServer.bind(0, '127.0.0.1', r))
 
 const body = randomBytes(9 * 1024 * 1024)
+const TYPES = { '.html': 'text/html', '.mpd': 'application/dash+xml', '.mp4': 'video/mp4', '.m4a': 'audio/mp4' }
 const files = http.createServer((req, res) => {
+  const clip = /^\/clip\/([\w.]+)$/.exec(req.url)?.[1]
+  const content = clip ? fs.readFileSync(path.join(here, 'clip', clip)) : body
   const range = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '')
   const from = range ? Number(range[1]) : 0
-  const to = range?.[2] ? Number(range[2]) : body.length - 1
+  const to = range?.[2] ? Number(range[2]) : content.length - 1
   res.writeHead(range ? 206 : 200, {
-    'accept-ranges': 'bytes', 'content-type': 'application/octet-stream', 'content-length': to - from + 1,
-    ...(range ? { 'content-range': `bytes ${from}-${to}/${body.length}` } : {}),
+    'accept-ranges': 'bytes', 'content-type': TYPES[path.extname(clip ?? '')] ?? 'application/octet-stream', 'content-length': to - from + 1,
+    ...(range ? { 'content-range': `bytes ${from}-${to}/${content.length}` } : {}),
   })
-  res.end(req.method === 'HEAD' ? undefined : body.subarray(from, to + 1))
+  res.end(req.method === 'HEAD' ? undefined : content.subarray(from, to + 1))
 })
 await new Promise((r) => files.listen(0, '127.0.0.1', r))
 
@@ -100,7 +107,8 @@ const env = {
   MOTRIX_ANDROID_DNS: `127.0.0.1:${dnsServer.address().port}`,
   MOTRIX_ANDROID_LOADER: loader, MOTRIX_ANDROID_LIBRARY_PATH: libs, MOTRIX_ANDROID_SHIM: shim,
   MOTRIX_ANDROID_NODE: path.join(work, 'bin/node'), MOTRIX_ANDROID_NODE_BINARY: native('libnode.so'),
-  MOTRIX_ANDROID_WATCH_STDIN: '1', PYTHONPATH: process.env.PYTHONPATH ?? '',
+  MOTRIX_ANDROID_WATCH_STDIN: '1',
+  PYTHONPATH: process.env.PYTHONPATH ?? '', ANDROID_API: process.env.ANDROID_API ?? '26', // for the filter
 }
 fs.symlinkSync(native('liblauncher.so'), path.join(work, 'bin/node'))
 const [gateway, address] = process.env.ROUTE?.split(',') ?? []
@@ -167,6 +175,28 @@ const torrent = async () => {
     tracker.close()
   }
 }
+// A page whose video comes as a picture and a sound file, like on the large video sites.
+const video = async () => {
+  for (const [name, command] of [['yt-dlp', 'installYtdlp'], ['FFmpeg', 'installFfmpeg']]) {
+    const result = await rpc('command', command)
+    check(`${name} installs`, result.ok ?? result.phase === 'installed', JSON.stringify(result))
+  }
+  const { version } = await rpc('query', 'getYtdlpDetection')
+  const { active } = await rpc('query', 'getFfmpegDetection')
+  check('both tools run', Boolean(version && active?.version), `${version}, ${active?.version}`)
+  await rpc('command', 'updateSettings', { media: { ytdlpEnabled: true } })
+  const page = `http://files.test:${files.address().port}/clip/watch.html`
+  const { taskId } = await rpc('command', 'createTask', { type: 'http', uris: [page], parseAsVideo: true, saveDir })
+  const task = await until('video', async () => {
+    const detail = await rpc('query', 'getTaskDetail', taskId)
+    return ['completed', 'error'].includes(detail.status) && detail
+  }, 90000)
+  // Reads both streams of the result, with the limits of Android too.
+  const [program, ...args] = [...filter, active.path, '-v', 'error', '-i', task.finalPath, '-map', '0:v', '-map', '0:a', '-f', 'null', '-']
+  const problems = task.finalPath ? spawnSync(program, args, { env: { ...env, PATH: process.env.PATH }, encoding: 'utf8' }) : { stderr: task.errorMessage }
+  check('a video is saved with its sound', problems.status === 0 && !problems.stderr, `${path.basename(task.finalPath ?? '')} ${problems.stderr}`)
+  if (task.finalPath) fs.rmSync(task.finalPath)
+}
 // What the app hears from the server.
 const heard = []
 const hear = (channel) => heard.filter((e) => e.channel === channel).map((e) => e.args[0])
@@ -200,6 +230,10 @@ try {
     const file = done.finalPath || done.diskPath
     check(`download ${round} finishes`, done.status === 'completed' && hash(fs.readFileSync(file)) === hash(body), `${path.basename(file ?? '')} ${done.errorMessage ?? ''}`)
   }
+  // The phone may sleep again when nothing is left to do.
+  const busy = () => hear('event:statsUpdated').map((stats) => stats.busyTasks)
+  await until('rest', async () => busy().at(-1) === 0)
+  check('tells the phone when to stay awake', busy().some((count) => count > 0))
   const before = await rpc('query', 'getSettings')
   await rpc('command', 'updateSettings', { engine: { dnsMode: 'engine' }, app: { checkForUpdatesOnLaunch: false } })
   const after = await rpc('query', 'getSettings')
@@ -229,6 +263,7 @@ try {
   }
   const ytdlp = await rpc('query', 'getYtdlpInstallStatus')
   check('yt-dlp can be installed', ytdlp.supported === true)
+  if (process.env.TOOLS) await video()
   // What the browser extension asks first: on this phone, from a computer, and through a name of someone else.
   const discovery = (host) => new Promise((resolve, reject) => {
     http.get({ host: '127.0.0.1', port: 16801, path: '/discovery', headers: { host } }, (res) => resolve(res.resume().statusCode)).on('error', reject)

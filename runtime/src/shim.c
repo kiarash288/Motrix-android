@@ -6,7 +6,7 @@
  * for system calls Bionic does not use. The bundled Node.js is built for Linux
  * (musl) and expects ENOSYS for a call the kernel does not offer, which makes
  * it fall back to an older call. The handler here turns the signal back into that
- * ENOSYS result.
+ * ENOSYS result. It must never be blocked: see also `masks` in build.mjs.
  *
  * 2. Name resolution. Android has no /etc/resolv.conf, so musl cannot find a
  * DNS server. getaddrinfo asks the forwarder that the app runs on loopback, at

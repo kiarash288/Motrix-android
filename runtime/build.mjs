@@ -110,6 +110,32 @@ function findStrip() {
 }
 const strip = findStrip()
 
+// Two things in musl that Android does not put up with. `mark` finds the spot in
+// the machine code, `bytes` go right after it.
+const ANDROID_FIXES = {
+  // accept() is refused with SIGSYS. accept4() is not, and the unused arguments
+  // that musl passes to accept() are what accept4() wants: no flags.
+  accept: {
+    'arm64-v8a': { mark: /\x06\0\x80\xd2\x05\0\x80\xd2\x04\0\x80\xd2[^]{4}(?=\x40\x19\x80\xd2)/g, bytes: '401e80d2' }, // mov x0, #242
+    x86_64: { mark: /\x6a\0\x45\x31\xc9\x45\x31\xc0[^]{3}\xbf(?=\x2b\0\0\0)/g, bytes: '20010000' }, // mov $288, %edi
+  },
+  // A refused call kills the process while SIGSYS is blocked, so shim.c cannot
+  // answer it. musl makes one (membarrier, until Android 9) when it loads a library
+  // with all signals blocked. Takes SIGSYS out of app_mask and all_mask.
+  masks: Object.fromEntries(abis.map((abi) => [abi, { mark: /(?=\xff\xff\xff\x7f\xfc\xff{11})/g, bytes: 'ffffff3ffcffffffffffffbfffffffff' }])),
+}
+async function fixForAndroid(file, abi, ...names) {
+  const data = await readFile(file)
+  const text = data.toString('latin1')
+  for (const name of names) {
+    const { mark, bytes } = ANDROID_FIXES[name][abi]
+    const found = [...text.matchAll(mark)]
+    if (found.length !== 1) throw new Error(`${file}: ${found.length} places for the ${name} fix`)
+    data.write(bytes, found[0].index + found[0][0].length, 'hex')
+  }
+  await writeFile(file, data)
+}
+
 await rm(output, { recursive: true, force: true })
 const assets = path.join(output, 'assets')
 await mkdir(assets, { recursive: true })
@@ -129,10 +155,12 @@ for (const abi of abis) {
   const library = (name) => path.join(root, 'usr/lib', readdirSync(path.join(root, 'usr/lib')).find((file) => new RegExp(`^${name}\\.so\\.\\d+\\.\\d+`).test(file)))
   await put(path.join(root, 'usr/local/bin/node'), 'libnode.so', true)
   await put(path.join(root, 'lib', target.loader), 'libmusl.so')
+  await fixForAndroid(path.join(libs, 'libmusl.so'), abi, 'accept', 'masks')
   await put(library('libstdc\\+\\+'), 'libstdcxx.so')
   await put(library('libz'), 'libzlib.so') // for yt-dlp
   await put(path.join(root, 'usr/lib/libgcc_s.so.1'), 'libgcc.so')
   await put(path.join(root, 'app/bin/aria2c'), 'libaria2c.so')
+  await fixForAndroid(path.join(libs, 'libaria2c.so'), abi, 'accept')
   await put(path.join(root, 'app/node_modules/better-sqlite3/prebuilds', target.sqlite), 'libbettersqlite3.so')
 
   const compile = (name, input, ...flags) =>

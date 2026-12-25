@@ -94,6 +94,7 @@ jobs:
           node runtime/build.mjs arm64-v8a
       - name: Test it with the limits of Android
         run: |
+          export PYTHONPATH=$(python3 -m site --user-site)
           gcc -O2 -Wall runtime/test/androidfs.c -o "$RUNNER_TEMP/androidfs" $(pkg-config --cflags --libs fuse3)
-          node runtime/test/e2e.mjs arm64-v8a "$RUNNER_TEMP/androidfs"
-          NO_RENAME2=1 node runtime/test/e2e.mjs arm64-v8a "$RUNNER_TEMP/androidfs"
+          TOOLS=1 NO_RENAME2=1 node runtime/test/e2e.mjs arm64-v8a "$RUNNER_TEMP/androidfs"
+          ANDROID_API=36 node runtime/test/e2e.mjs arm64-v8a "$RUNNER_TEMP/androidfs"

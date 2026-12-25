@@ -24,7 +24,7 @@ node runtime/build.mjs          # کد Motrix را دریافت می‌کند، 
 | `runtime/patches/`، `runtime/src/android-features.ts` | روشن کردن امکاناتی که Motrix فقط در نسخهٔ دسکتاپ دارد |
 | `runtime/src/texts.json` | متن‌های مخصوص گوشی و ترجمه‌های فارسی که در نسخهٔ اصلی نبود |
 | بقیهٔ `runtime/src/` | سازگار کردن Node.js و aria2 با اندروید، و اتصال صفحه به گوشی |
-| `runtime/test/` | آزمایش هسته روی لینوکس با شبیه‌سازی محدودیت‌های اندروید |
+| `runtime/test/` | آزمایش هسته روی لینوکس با همان فیلتر فراخوان‌های سیستمی که اندروید روی برنامه‌ها می‌گذارد |
 | `app/` | برنامهٔ اندروید (Kotlin، بدون کتابخانهٔ جانبی) |
 | `app/test/` | آزمایش برنامه روی شبیه‌ساز اندروید |
 | `.github/workflows/android.yml` | ساخت و آزمایش خودکار در GitHub با هر Pull Request |
@@ -33,7 +33,7 @@ node runtime/build.mjs          # کد Motrix را دریافت می‌کند، 
 
 کد این مخزن تحت MIT است. Motrix هم MIT است، اما APK شامل بخش‌هایی با مجوز دیگر است:
 
-- نسخهٔ اختصاصی [aria2](https://github.com/motrixapp/aria2) تحت GPL-2.0-or-later. اگر APK را به کسی می‌دهید باید کد منبع آن را هم در دسترس بگذارید.
+- نسخهٔ اختصاصی [aria2](https://github.com/motrixapp/aria2) تحت GPL-2.0-or-later. اگر APK را به کسی می‌دهید باید کد منبع آن را هم در دسترس بگذارید. تنها تغییر آن در اینجا شمارهٔ یک فراخوان سیستمی است (`ANDROID_FIXES` در `runtime/build.mjs`).
 - چند آیکن رابط کاربری MIT نیستند. فهرست آن‌ها در `THIRD_PARTY_NOTICES.md` نسخهٔ اصلی است.
 
 این پروژه وابسته به سازندگان Motrix نیست.

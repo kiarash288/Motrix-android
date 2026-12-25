@@ -32,8 +32,9 @@ const expect = (ok, detail) => { if (!ok) throw new Error(detail) }
 const unescape = (text) => text.replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(n)).replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
 /** Everything on the screen that Android can describe, except the page itself. */
 const screen = () =>
-  [...adb('exec-out', 'uiautomator', 'dump', '/dev/tty').matchAll(/<node ([^>]*)>/g)].map(([, node]) =>
+  [...shell('F=/data/local/tmp/screen.xml; rm -f $F; uiautomator dump $F > /dev/null 2>&1; cat $F 2> /dev/null || true').matchAll(/<node ([^>]*)>/g)].map(([, node]) =>
     Object.fromEntries([...node.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, key, value]) => [key, unescape(value)])))
+const words = (nodes) => nodes.filter((node) => node.text).map((node) => node.text).join(' | ')
 const tap = ({ bounds }) => {
   const [left, top, right, bottom] = bounds.match(/\d+/g).map(Number)
   shell(`input tap ${(left + right) >> 1} ${(top + bottom) >> 1}`)
@@ -45,6 +46,10 @@ const shot = (name) => {
   fs.writeFileSync(path.join(shots, `${name}.png`), execFileSync('adb', ['exec-out', 'screencap', '-p'], { maxBuffer: 1 << 28, timeout: 30_000 }))
 }
 let failed = 0
+const showLogs = () => {
+  try { console.log(adb('exec-out', 'run-as', APP, 'tail', '-n', '80', 'files/server.log')) } catch {}
+  console.log(adb('logcat', '-d', '-t', '600', 'Motrix:V', 'MotrixDns:V', 'AndroidRuntime:E', 'chromium:W', 'ActivityManager:W', 'audit:W', '*:S'))
+}
 const step = async (name, run) => {
   const started = Date.now()
   try {
@@ -99,14 +104,18 @@ class Page {
 // ── Files for the phone to download from this computer ──────────────────────
 const body = randomBytes(6 * 1024 * 1024)
 const sha256 = (data) => createHash('sha256').update(data).digest('hex')
+const clips = path.join(import.meta.dirname, '../../runtime/test/clip')
+const TYPES = { '.html': 'text/html', '.mpd': 'application/dash+xml', '.mp4': 'video/mp4', '.m4a': 'audio/mp4' }
 const server = http.createServer(async (req, res) => {
   const slow = req.url.includes('slow')
+  const clip = /^\/clip\/([\w.]+)$/.exec(req.url)?.[1]
+  const content = clip ? fs.readFileSync(path.join(clips, clip)) : body
   const range = !slow && /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '')
   const from = range ? Number(range[1]) : 0
-  const part = body.subarray(from, range?.[2] ? Number(range[2]) + 1 : undefined)
+  const part = content.subarray(from, range?.[2] ? Number(range[2]) + 1 : undefined)
   res.writeHead(range ? 206 : 200, {
-    'content-type': 'application/octet-stream', 'content-length': part.length, ...(!slow && { 'accept-ranges': 'bytes' }),
-    ...(range && { 'content-range': `bytes ${from}-${from + part.length - 1}/${body.length}` }),
+    'content-type': TYPES[path.extname(clip ?? '')] ?? 'application/octet-stream', 'content-length': part.length, ...(!slow && { 'accept-ranges': 'bytes' }),
+    ...(range && { 'content-range': `bytes ${from}-${from + part.length - 1}/${content.length}` }),
   })
   if (req.method === 'HEAD') return res.end()
   if (!slow) return res.end(part)
@@ -144,6 +153,12 @@ const finished = (name, ms) => until(`${name} is downloaded`, async () => {
   expect(task?.status !== 'error', `${task?.errorCode} ${task?.errorMessage}`)
   return task?.status === 'completed' && task
 }, ms)
+const engineReady = async () => (await (await fetch(`http://127.0.0.1:${rpc.port}/healthz`)).json()).engine?.state === 'ready'
+const openPage = async () => {
+  const next = await Page.open()
+  return (await next.run(() => Boolean(window.MotrixAndroid && document.querySelector('[data-slot="sidebar-wrapper"]')))) && next
+}
+const programs = () => shell('ps -A -o ARGS').split('\n').filter((line) => /libnode\.so|libaria2c\.so/.test(line)).length
 const field = (text) => [...document.querySelectorAll('textarea, input')].some((e) => e.value.includes(text))
 const noDialog = () => ![...document.querySelectorAll('[role=dialog], [role=alertdialog]')].some((e) => e.getClientRects().length)
 const back = () => shell('input keyevent KEYCODE_BACK')
@@ -153,8 +168,7 @@ await step('install', () => {
   if (sdk >= 33) shell(`cmd locale set-app-locales ${APP} --locales fa-IR`)
   return answer
 })
-await step('first start', async () => {
-  adb('logcat', '-c')
+const running = await step('first start', async () => {
   shell(`am start -W -n ${APP}/.MainActivity`)
   const seen = new Set()
   await until('the page', async () => {
@@ -163,8 +177,8 @@ await step('first start', async () => {
     const next = nodes.find(button('aerr_wait')) ?? nodes.find(button('permission_allow_all_button')) ?? nodes.find(button('permission_allow_button')) ??
       nodes.find(button('continue_button')) ?? (nodes.some((node) => /web view|نمایشگر وب/.test(node.text)) ? nodes.find(button('button2')) : nodes.find(button('button1')))
     if (next) {
-      const text = nodes.filter((node) => node.text).map((node) => node.text).join(' | ')
-      if (!seen.has(text)) shot(`start-${seen.size + 1}`)
+      const text = words(nodes).slice(0, 300)
+      if (!seen.has(text)) shot(`start-${seen.size + 1}`), console.log(`     asked: ${text}`)
       seen.add(text)
       tap(next)
       return false
@@ -172,18 +186,15 @@ await step('first start', async () => {
     const store = adb('exec-out', 'run-as', APP, 'cat', `shared_prefs/${APP}_preferences.xml`)
     token = /name="token">([^<]+)</.exec(store)?.[1]
     rpc.port ??= token && adb('forward', 'tcp:0', 'tcp:18700').trim()
-    const health = await (await fetch(`http://127.0.0.1:${rpc.port}/healthz`)).json()
-    if (health.engine?.state !== 'ready') return false
-    if (!modern) return true
-    page ??= await Page.open()
-    return page.run(() => Boolean(window.MotrixAndroid && document.querySelector('[data-slot="sidebar-wrapper"]')))
+    return (await engineReady()) && (!modern || (page = await openPage()))
   }, 180_000)
-  for (const text of seen) console.log(`     asked: ${text.slice(0, 400)}`)
   shot('dashboard')
-  return page ? await page.run(() => `${document.documentElement.lang} ${innerWidth}x${innerHeight}`) : ''
+  const filter = /Seccomp:\s*(\d)/.exec(shell(`cat /proc/$(pidof ${APP})/status`))?.[1]
+  return `${filter === '0' ? 'without' : 'with'} the system call filter, ${page ? await page.run(() => `${document.documentElement.lang} ${innerWidth}x${innerHeight}`) : 'no page'}`
 })
-if (!token) {
-  console.log(adb('logcat', '-d', '-t', '400'))
+if (!running) {
+  console.log(`on the screen: ${words(screen())}`)
+  showLogs()
   process.exit(1)
 }
 
@@ -261,10 +272,7 @@ if (page) {
     tap(lan)
     await until('no access', () => /0100007F:490C .* 0A /.test(sockets()) && !/\b0+:(490C|41A1) .* 0A /.test(sockets()))
     back()
-    page = await until('the page', async () => {
-      const next = await Page.open()
-      return (await next.run(() => Boolean(document.querySelector('[data-slot="sidebar-wrapper"]')))) && next
-    })
+    page = await until('the page', openPage)
     return address
   })
 }
@@ -279,20 +287,27 @@ await step('downloads continue in the background', async () => {
   await finished('slow.bin')
   await until('the phone may sleep again', () => !/PARTIAL_WAKE_LOCK\s+'motrix:downloads'/.test(shell('dumpsys power')), 10_000)
 })
-await step('yt-dlp and FFmpeg install and run', async () => {
-  const states = []
-  for (const [command, query] of [['installYtdlp', 'getYtdlpDetection'], ['installFfmpeg', 'getFfmpegDetection']]) {
-    await rpc('command', command)
-    states.push(await until(command, async () => {
-      const found = await rpc('query', query)
-      return found.version && `${command.slice(7)} ${found.version}`
-    }, 120_000))
+await step('yt-dlp and FFmpeg install and save a video with its sound', async () => {
+  for (const command of ['installYtdlp', 'installFfmpeg']) {
+    const result = await rpc('command', command)
+    expect(result.ok ?? result.phase === 'installed', `${command}: ${JSON.stringify(result)}`)
   }
-  return states.join(', ')
+  const { version } = await rpc('query', 'getYtdlpDetection')
+  const { active } = await rpc('query', 'getFfmpegDetection')
+  expect(version && active?.version, 'a tool does not run')
+  await rpc('command', 'updateSettings', { media: { ytdlpEnabled: true } })
+  const { taskId } = await rpc('command', 'createTask', { type: 'http', uris: [`${web}/clip/watch.html`], parseAsVideo: true, saveDir: '/storage/emulated/0/Download/Motrix' })
+  const { finalPath } = await until('the video', async () => {
+    const task = await rpc('query', 'getTaskDetail', taskId)
+    expect(task.status !== 'error', task.errorMessage)
+    return task.status === 'completed' && task
+  })
+  const video = execFileSync('adb', ['exec-out', `cat '${finalPath}'`])
+  expect(video.toString('latin1').split('trak').length === 3, 'the video or its sound is missing')
+  return `${version}, ${active.version}, ${path.basename(finalPath)}`
 })
 await step('quit from the notification', async () => {
-  const processes = () => shell('ps -A -o ARGS').split('\n').filter((line) => /libnode\.so|libaria2c\.so/.test(line)).length
-  expect(processes() >= 2, `only ${processes()} programs were running`)
+  expect(programs() >= 2, `only ${programs()} programs were running`)
   shell('cmd statusbar expand-notifications')
   const quit = await until('the button', () => {
     const nodes = screen()
@@ -302,15 +317,25 @@ await step('quit from the notification', async () => {
   }, 30_000)
   shot('quit')
   tap(quit)
-  await until('all programs end', () => processes() === 0, 20_000)
+  await until('all programs end', () => programs() === 0, 20_000)
   shell('cmd statusbar collapse')
+})
+await step('closes itself in the background, and comes back', async () => {
+  const open = async () => {
+    shell(`am start -W -n ${APP}/.MainActivity`)
+    await until('the engine', engineReady)
+    if (modern) page = await until('the page', openPage)
+  }
+  await open()
+  shell('input keyevent KEYCODE_HOME')
+  await until('all programs end', () => programs() === 0, 90_000)
+  await open()
+  shot('back')
+  return `${(await rpc('query', 'listTasks')).length} downloads in the list`
 })
 
 const crashes = adb('logcat', '-d', '-b', 'crash').split('\n').filter((line) => line.includes(APP))
 await step('no crashes', () => expect(crashes.length === 0, crashes.join('\n')))
-if (failed) {
-  console.log(adb('exec-out', 'run-as', APP, 'tail', '-n', '80', 'files/server.log'))
-  console.log(adb('logcat', '-d', '-t', '600', 'Motrix:V', 'MotrixDns:V', 'AndroidRuntime:E', 'chromium:W', 'ActivityManager:W', 'audit:W', '*:S'))
-}
+if (failed) showLogs()
 server.close()
 process.exit(failed ? 1 : 0)

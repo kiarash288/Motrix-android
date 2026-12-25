@@ -1,22 +1,37 @@
-"""Run a program under a filter that raises SIGSYS for calls Android refuses."""
+"""Run a program under the system call filter that Android puts on every app.
+
+usage: seccomp_exec.py <program> [argument ...]
+ANDROID_API chooses the Android version; 26 is the strictest that the app supports.
+"""
 import os
 import sys
 
 import pyseccomp as seccomp
 
-BLOCKED = """io_uring_setup io_uring_enter io_uring_register statx clone3 rseq
-faccessat2 openat2 close_range pidfd_open pidfd_getfd pidfd_send_signal
-set_mempolicy mbind migrate_pages move_pages keyctl add_key request_key bpf
-userfaultfd landlock_create_ruleset landlock_add_rule landlock_restrict_self
-epoll_pwait2 fchmodat2 futex_waitv process_madvise cachestat shmget shmat
-semget msgget swapon mount umount2 chroot setns unshare""".split()
+level = int(os.environ.pop("ANDROID_API", "26"))
+allowed = set()
+since = 0
+with open(os.path.join(os.path.dirname(__file__), "android-syscalls.txt")) as lines:
+    for line in lines:
+        words = [] if line.startswith("#") else line.split()
+        if words and words[0].endswith(":"):
+            since = int(words.pop(0)[:-1])
+        if since <= level:
+            allowed.update(words)
 
-only = os.environ.pop("ONLY_BLOCK", "").split()
-flt = seccomp.SyscallFilter(seccomp.ALLOW)
-for name in only or BLOCKED:
-    try:
-        flt.add_rule(seccomp.TRAP, name)
-    except (OSError, RuntimeError) as error:
-        print("filter skips", name, error, file=sys.stderr)
+# The programs for x86_64 also use old calls that a phone's processor never had.
+if seccomp.system_arch() == seccomp.Arch.X86_64:
+    for number in range(512):
+        try:
+            name = seccomp.resolve_syscall(seccomp.Arch.X86_64, number).decode()
+        except ValueError:
+            continue
+        if seccomp.resolve_syscall(seccomp.Arch.AARCH64, name) < 0:
+            allowed.add(name)
+
+flt = seccomp.SyscallFilter(seccomp.TRAP)
+for name in sorted(allowed):
+    if seccomp.resolve_syscall(seccomp.system_arch(), name) != -1:  # known to libseccomp
+        flt.add_rule(seccomp.ALLOW, name)
 flt.load()
 os.execv(sys.argv[1], sys.argv[1:])

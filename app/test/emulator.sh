@@ -14,11 +14,26 @@ emulator -avd motrix -no-window -no-audio -no-boot-anim -no-snapshot -gpu swifts
 emulator=$!
 trap 'kill $emulator 2> /dev/null; wait $emulator || true; rm -rf "$work"' EXIT
 
-booted() { [ "$(timeout 10 adb shell getprop sys.boot_completed 2> /dev/null)" = 1 ]; }
-for _ in {1..150}; do
-  booted && break
-  kill -0 $emulator 2> /dev/null || break
-  sleep 2
-done
-booted || { tail -20 "$work/log"; exit 1; }
+booted() {
+  for _ in {1..150}; do
+    [ "$(timeout 10 adb shell getprop sys.boot_completed 2> /dev/null)" = 1 ] && return
+    kill -0 $emulator 2> /dev/null || break
+    sleep 2
+  done
+  tail -20 "$work/log"
+  return 1
+}
+booted
+
+# The x86_64 programs still make system calls that phones never had and that
+# Android refuses to apps. Starts Android again without that filter, but with
+# SELinux on. runtime/test/e2e.mjs tries the programs for phones with the filter.
+adb root
+until [ "$(timeout 10 adb shell id -u 2> /dev/null)" = 0 ]; do sleep 1; done
+adb shell 'setenforce 0; stop; setprop sys.boot_completed 0; start'
+booted
+adb shell setenforce 1
+adb unroot
+until [ "$(timeout 10 adb shell id -u 2> /dev/null)" = 2000 ]; do sleep 1; done
+
 timeout 900 node "$(dirname "$0")/device.mjs" "$apk" ${shots:+"$shots"}
