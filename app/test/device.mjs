@@ -336,6 +336,42 @@ if (page) {
     expect(await page.run(() => location.hash.startsWith('#/downloads')), 'the back key left the list')
     await rpc('command', 'removeTask', { taskId, deleteWithFiles: true })
   })
+  await step('turning the phone keeps the page', async () => {
+    await page.run(() => { window.sameLoad = true })
+    const turn = async (side) => {
+      shell(`settings put system user_rotation ${side}`)
+      await page.until('the new shape', (wide) => window.sameLoad && innerWidth > innerHeight === wide, side === 1)
+    }
+    shell('settings put system accelerometer_rotation 0')
+    await turn(1)
+    await sleep(1_500)
+    shot('landscape')
+    await turn(0)
+  })
+  await step('font size of the phone', async () => {
+    const width = () => page.run(() => {
+      const text = document.body.appendChild(document.createElement('span'))
+      text.textContent = 'Motrix'.repeat(10)
+      text.style.cssText = 'position: absolute; font-size: 40px'
+      const { width } = text.getBoundingClientRect()
+      text.remove()
+      return width
+    })
+    const normal = await width()
+    // Android starts the screen again for this, and the page with it.
+    const change = (scale, percent) => {
+      shell(`settings put system font_scale ${scale}`)
+      return until(`text at ${percent} %`, async () => {
+        page = (await openPage()) || page
+        return Math.abs((await width()) / normal * 100 - percent) < 3
+      })
+    }
+    await change('1.5', 115)
+    await page.run(() => window.motrixAndroid.receive('navigate', { path: '/downloads/all' }))
+    await sleep(1_500)
+    shot('large-text')
+    await change('1.0', 100)
+  })
   if (sdk >= 31) await step('colour of the wallpaper', async () => {
     await rpc('command', 'updateSettings', { app: { sidebarColor: 'auto' } })
     await page.until('the colour', () => Boolean(document.documentElement.style.getPropertyValue('--sidebar-hue')))

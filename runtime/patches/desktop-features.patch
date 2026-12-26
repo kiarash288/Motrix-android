@@ -777,7 +777,7 @@ index 2f54ce2..62f3588 100644
 +  return window.matchMedia?.('(pointer: coarse)').matches ? 36 : 24
 +}
 diff --git a/src/renderer/components/desktop-kit/inspector-drawer.tsx b/src/renderer/components/desktop-kit/inspector-drawer.tsx
-index eb97b22..ca7d9eb 100644
+index eb97b22..cefcb4b 100644
 --- a/src/renderer/components/desktop-kit/inspector-drawer.tsx
 +++ b/src/renderer/components/desktop-kit/inspector-drawer.tsx
 @@ -41,6 +41,7 @@ export function InspectorDrawer({
@@ -806,7 +806,7 @@ index eb97b22..ca7d9eb 100644
        snapToSequentialPoints
        onSnapPointChange={(point) => {
          if (typeof point === 'number') selectHeight(point)
-@@ -116,6 +121,9 @@ export function InspectorDrawer({
+@@ -116,10 +121,15 @@ export function InspectorDrawer({
          }
          onClose()
        }}
@@ -816,7 +816,14 @@ index eb97b22..ca7d9eb 100644
      >
        <DrawerPortal container={container}>
          <DrawerViewport
-@@ -174,6 +182,10 @@ export function InspectorDrawer({
+-          className="pointer-events-none absolute inset-0 z-30 flex items-end overflow-hidden"
++          // Not "hidden": the browser would scroll that to a tab which gets the
++          // focus while the drawer is still on its way up.
++          className="pointer-events-none absolute inset-0 z-30 flex items-end overflow-clip"
+           style={{ bottom: bottomInset }}
+         >
+           <DrawerPopup
+@@ -174,6 +184,10 @@ export function InspectorDrawer({
                      event.stopPropagation()
                  }}
                >
@@ -827,7 +834,7 @@ index eb97b22..ca7d9eb 100644
                  {renderHeader(
                    // biome-ignore lint/a11y/useSemanticElements: The header's empty space is a keyboard-adjustable drawer resize control.
                    <div
-@@ -184,7 +196,7 @@ export function InspectorDrawer({
+@@ -184,7 +198,7 @@ export function InspectorDrawer({
                      aria-valuemin={snapPoints[0]}
                      aria-valuemax={maximum}
                      aria-valuenow={height}
@@ -849,6 +856,29 @@ index 817c41b..cc88a1e 100644
  
  /**
   * A PanelShell header action that adapts to the compact header: full mode
+diff --git a/src/renderer/components/desktop-kit/panel/panel-shell.tsx b/src/renderer/components/desktop-kit/panel/panel-shell.tsx
+index c998e34..edcf3b8 100644
+--- a/src/renderer/components/desktop-kit/panel/panel-shell.tsx
++++ b/src/renderer/components/desktop-kit/panel/panel-shell.tsx
+@@ -51,7 +51,8 @@ export function PanelShell({
+           // wrapper in AppLayout), i.e. centerline y=27. The inset sits 8px
+           // down (m-2), so 5px top padding centers a 28px row at
+           // 8 + 5 + 14 = 27 — same line as the traffic lights ({x:20,y:20}).
+-          'compact-header:py-[5px]',
++          // The larger buttons of a touch screen need less padding for that.
++          'compact-header:py-[5px] compact-header:pointer-coarse:pt-px',
+           'compact-header:ps-[var(--window-chrome-safe-area-leading)] compact-header:pe-[var(--window-chrome-safe-area-trailing)]',
+           headerClassName
+         )}
+@@ -68,7 +69,7 @@ export function PanelShell({
+           // Keep actions above the z-30 WindowChrome drag strip but below the
+           // z-50 modal layer so dialogs always cover background controls.
+           className={cn(
+-            'relative z-40 flex min-h-9 shrink-0 items-center gap-2 compact-header:min-h-7',
++            'relative z-40 flex min-h-9 shrink-0 items-center gap-2 compact-header:min-h-7 compact-header:pointer-coarse:min-h-9',
+             'app-no-drag',
+             actionsDraggable && 'compact-header:app-drag',
+             actionsClassName
 diff --git a/src/renderer/components/desktop-kit/toolbar/toolbar-button.tsx b/src/renderer/components/desktop-kit/toolbar/toolbar-button.tsx
 index ef23d94..bbdd553 100644
 --- a/src/renderer/components/desktop-kit/toolbar/toolbar-button.tsx
@@ -876,7 +906,7 @@ index 4299158..3dc4f08 100644
        )}
      >
 diff --git a/src/renderer/components/desktop-kit/toolbar/toolbar-search.tsx b/src/renderer/components/desktop-kit/toolbar/toolbar-search.tsx
-index a012d0c..3744df6 100644
+index a012d0c..537915c 100644
 --- a/src/renderer/components/desktop-kit/toolbar/toolbar-search.tsx
 +++ b/src/renderer/components/desktop-kit/toolbar/toolbar-search.tsx
 @@ -10,7 +10,7 @@ import {
@@ -888,16 +918,56 @@ index a012d0c..3744df6 100644
  import { ToolbarButton } from './toolbar-button'
  import { ToolbarGroup } from './toolbar-group'
  
-@@ -51,7 +51,7 @@ export function ToolbarSearch({
+@@ -36,10 +36,36 @@ export interface ToolbarSearchProps {
+   'data-filter-active'?: boolean
+ }
+ 
++/**
++ * The text of a field whose owner may hand it back later than the next key,
++ * such as from the address of the page. React would undo that key, so the field
++ * keeps what was typed and only follows a text that it did not send itself.
++ */
++function useTypedText(
++  value: string,
++  onValueChange: (value: string) => void
++): [string, (value: string) => void] {
++  const [typed, setTyped] = useState(value)
++  const sent = useRef<string[]>([])
++  useEffect(() => {
++    const index = sent.current.indexOf(value)
++    sent.current = index < 0 ? [] : sent.current.slice(index + 1)
++    if (index < 0) setTyped(value)
++  }, [value])
++  return [
++    typed,
++    (next) => {
++      sent.current.push(next)
++      setTyped(next)
++      onValueChange(next)
++    },
++  ]
++}
++
+ /** Shared disclosure, focus, clear and Escape behavior for panel searches. */
+ export function ToolbarSearch({
+-  value,
+-  onValueChange,
++  value: givenValue,
++  onValueChange: sendValue,
+   label,
+   clearLabel,
+   placeholder = label,
+@@ -51,7 +77,8 @@ export function ToolbarSearch({
    width = 230,
    ...props
  }: ToolbarSearchProps) {
 -  const compact = useCompactHeader()
 +  const buttonSize = useToolbarButtonSize()
++  const [value, onValueChange] = useTypedText(givenValue, sendValue)
    const [requested, setRequested] = useState(false)
    const expanded =
      (controlledExpanded ?? requested) || Boolean(value.trim()) || keepExpanded
-@@ -109,7 +109,7 @@ export function ToolbarSearch({
+@@ -109,7 +136,7 @@ export function ToolbarSearch({
          expanded &&
            'min-w-20 shrink has-[input:focus]:border-[#7388a3] dark:has-[input:focus]:border-[#97aac4]'
        )}
@@ -906,7 +976,7 @@ index a012d0c..3744df6 100644
      >
        {expanded ? (
          <>
-@@ -144,7 +144,7 @@ export function ToolbarSearch({
+@@ -144,7 +171,7 @@ export function ToolbarSearch({
                  requestExpanded(false)
                } else onEmptyEscape?.()
              }}
@@ -915,6 +985,53 @@ index a012d0c..3744df6 100644
            />
            {value.length > 0 && (
              <ToolbarButton
+diff --git a/src/renderer/components/desktop-kit/toolbar/toolbar.test.tsx b/src/renderer/components/desktop-kit/toolbar/toolbar.test.tsx
+index 972000a..3d3f879 100644
+--- a/src/renderer/components/desktop-kit/toolbar/toolbar.test.tsx
++++ b/src/renderer/components/desktop-kit/toolbar/toolbar.test.tsx
+@@ -39,7 +39,42 @@ function SearchExample({ initialValue = '', keepExpanded = false }) {
+   )
+ }
+ 
++function SlowOwner() {
++  const [value, setValue] = useState('')
++  return (
++    <>
++      <Toolbar label="Files">
++        <ToolbarSearch
++          value={value}
++          onValueChange={(next) => setTimeout(() => setValue(next), 20)}
++          label="Search files"
++          clearLabel="Clear search"
++          keepExpanded
++        />
++      </Toolbar>
++      <output>{value}</output>
++      <button type="button" onClick={() => setValue('other')}>
++        Change
++      </button>
++    </>
++  )
++}
++
+ describe('Toolbar', () => {
++  it('keeps every key when its owner hands the text back later', async () => {
++    const user = userEvent.setup()
++    render(<SlowOwner />)
++    const input = screen.getByRole('textbox', { name: 'Search files' })
++    await user.type(input, 'film')
++    expect(input).toHaveValue('film')
++    await waitFor(() =>
++      expect(screen.getByRole('status')).toHaveTextContent('film')
++    )
++    expect(input).toHaveValue('film')
++    await user.click(screen.getByRole('button', { name: 'Change' }))
++    expect(input).toHaveValue('other')
++  })
++
+   it('moves focus across buttons and links with arrows, skipping disabled controls', async () => {
+     const user = userEvent.setup()
+     render(<SearchExample />)
 diff --git a/src/renderer/components/file-list/file-list.tsx b/src/renderer/components/file-list/file-list.tsx
 index ec79468..fc4d5a1 100644
 --- a/src/renderer/components/file-list/file-list.tsx
@@ -1015,6 +1132,19 @@ index ec79468..fc4d5a1 100644
              </span>
              {renderRowTrailing && (
                <span className="w-14 shrink-0 truncate text-end">
+diff --git a/src/renderer/components/settings-kit/settings-fields.tsx b/src/renderer/components/settings-kit/settings-fields.tsx
+index c05ab8a..cb5ef85 100644
+--- a/src/renderer/components/settings-kit/settings-fields.tsx
++++ b/src/renderer/components/settings-kit/settings-fields.tsx
+@@ -184,7 +184,7 @@ export function SettingsNumberField<
+   max,
+   step,
+   placeholder,
+-  inputClassName = 'w-30 h-8',
++  inputClassName = 'w-30 min-w-24 h-8',
+   suffix,
+   footer,
+ }: BaseFieldProps<Values, Name> & {
 diff --git a/src/renderer/components/settings-kit/settings-form-row.tsx b/src/renderer/components/settings-kit/settings-form-row.tsx
 index 605cd6a..4235783 100644
 --- a/src/renderer/components/settings-kit/settings-form-row.tsx
@@ -1035,6 +1165,53 @@ index 605cd6a..4235783 100644
  }: {
    children: ReactNode
    className?: string
+diff --git a/src/renderer/components/ui/alert-dialog.tsx b/src/renderer/components/ui/alert-dialog.tsx
+index b55de0a..2a0f7fb 100644
+--- a/src/renderer/components/ui/alert-dialog.tsx
++++ b/src/renderer/components/ui/alert-dialog.tsx
+@@ -115,7 +115,7 @@ function AlertDialogTitle({
+     <AlertDialogPrimitive.Title
+       data-slot="alert-dialog-title"
+       className={cn(
+-        'font-heading text-lg font-medium sm:group-data-[size=default]/alert-dialog-content:group-has-data-[slot=alert-dialog-media]/alert-dialog-content:col-start-2',
++        'font-heading text-lg font-medium [overflow-wrap:anywhere] sm:group-data-[size=default]/alert-dialog-content:group-has-data-[slot=alert-dialog-media]/alert-dialog-content:col-start-2',
+         className
+       )}
+       {...props}
+@@ -131,7 +131,7 @@ function AlertDialogDescription({
+     <AlertDialogPrimitive.Description
+       data-slot="alert-dialog-description"
+       className={cn(
+-        'text-sm text-balance text-muted-foreground md:text-pretty *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground',
++        'text-sm text-balance text-muted-foreground [overflow-wrap:anywhere] md:text-pretty *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground',
+         className
+       )}
+       {...props}
+diff --git a/src/renderer/components/ui/dialog.tsx b/src/renderer/components/ui/dialog.tsx
+index d84c4e1..44a371e 100644
+--- a/src/renderer/components/ui/dialog.tsx
++++ b/src/renderer/components/ui/dialog.tsx
+@@ -127,7 +127,10 @@ function DialogTitle({ className, ...props }: DialogPrimitive.Title.Props) {
+   return (
+     <DialogPrimitive.Title
+       data-slot="dialog-title"
+-      className={cn('font-heading leading-none font-medium', className)}
++      className={cn(
++        'font-heading leading-none font-medium [overflow-wrap:anywhere]',
++        className
++      )}
+       {...props}
+     />
+   )
+@@ -141,7 +144,7 @@ function DialogDescription({
+     <DialogPrimitive.Description
+       data-slot="dialog-description"
+       className={cn(
+-        'text-sm text-muted-foreground *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground',
++        'text-sm text-muted-foreground [overflow-wrap:anywhere] *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground',
+         className
+       )}
+       {...props}
 diff --git a/src/renderer/components/ui/dropdown-menu.tsx b/src/renderer/components/ui/dropdown-menu.tsx
 index 882488e..952ee51 100644
 --- a/src/renderer/components/ui/dropdown-menu.tsx
@@ -1048,6 +1225,21 @@ index 882488e..952ee51 100644
          className
        )}
        {...props}
+diff --git a/src/renderer/components/ui/menu-density.css b/src/renderer/components/ui/menu-density.css
+index dbfd4fb..e42dc44 100644
+--- a/src/renderer/components/ui/menu-density.css
++++ b/src/renderer/components/ui/menu-density.css
+@@ -22,3 +22,10 @@
+   line-height: inherit;
+   letter-spacing: normal;
+ }
++/* Room for a finger, as in the menu of the app. */
++@media (pointer: coarse) {
++  [data-menu-density="compact"] [role^="menuitem"] {
++    min-height: 40px;
++    font-size: 14px;
++  }
++}
 diff --git a/src/renderer/features/plugin-operations/operation-form.tsx b/src/renderer/features/plugin-operations/operation-form.tsx
 index 93d6882..3ae8f11 100644
 --- a/src/renderer/features/plugin-operations/operation-form.tsx
@@ -1931,6 +2123,21 @@ index 809448b..352fff8 100644
            />
          )}
        </div>
+diff --git a/src/renderer/routes/downloads/inspector/remove-tasks-dialog.tsx b/src/renderer/routes/downloads/inspector/remove-tasks-dialog.tsx
+index 9acc5e1..d216977 100644
+--- a/src/renderer/routes/downloads/inspector/remove-tasks-dialog.tsx
++++ b/src/renderer/routes/downloads/inspector/remove-tasks-dialog.tsx
+@@ -106,8 +106,8 @@ export function RemoveTasksDialog({
+       }}
+     >
+       <DialogContent initialFocus={cancelRef} showCloseButton={!busy}>
+-        <DialogHeader>
+-          <DialogTitle>{title}</DialogTitle>
++        <DialogHeader className="pe-8">
++          <DialogTitle className="leading-snug">{title}</DialogTitle>
+         </DialogHeader>
+         <div className="flex items-center gap-2 text-sm">
+           <Checkbox
 diff --git a/src/renderer/routes/downloads/inspector/task-inspector-action-bar.tsx b/src/renderer/routes/downloads/inspector/task-inspector-action-bar.tsx
 index 2b4a74f..874bf39 100644
 --- a/src/renderer/routes/downloads/inspector/task-inspector-action-bar.tsx
@@ -3396,7 +3603,7 @@ index 13986fe..7dbf709 100644
                                {t(`trackers.sync.details.reason.${row.reason}`)}
                              </span>
 diff --git a/src/renderer/styles/globals.css b/src/renderer/styles/globals.css
-index 3e7c1b1..dc727a3 100644
+index 3e7c1b1..7bba8dd 100644
 --- a/src/renderer/styles/globals.css
 +++ b/src/renderer/styles/globals.css
 @@ -372,6 +372,27 @@
@@ -3427,6 +3634,20 @@ index 3e7c1b1..dc727a3 100644
  }
  
  [data-slot="onboarding-surface"] {
+@@ -745,6 +766,13 @@ html[data-reduced-motion="true"] *::after {
+     padding-inline: 16px;
+   }
+ }
++/* The buttons beside the logo are larger on touch screens. */
++@media (pointer: coarse) {
++  .web-window-chrome {
++    --window-chrome-safe-area-leading: 184px;
++  }
++}
++
+ @media (pointer: coarse) and (width < 640px) {
+   .web-window-chrome [data-slot="panel-shell-header"],
+   .electron-window-chrome [data-slot="panel-shell-header"] {
 diff --git a/src/server/bridge/remote-extension-host-policy.ts b/src/server/bridge/remote-extension-host-policy.ts
 index 949d2d9..64d2686 100644
 --- a/src/server/bridge/remote-extension-host-policy.ts

@@ -225,6 +225,20 @@ await step('every page fits a narrow phone and has its texts', async () => {
   await page.setViewportSize({ width: 392, height: 800 })
   expect(!wrong.length, wrong.slice(0, 5).join(' | '))
 })
+await step('on its side, the title stands clear of the buttons', async () => {
+  await page.setViewportSize({ width: 760, height: 360 })
+  await send('navigate', { path: '/downloads/all' })
+  await page.waitForTimeout(600)
+  const room = await page.evaluate(() => {
+    const visible = (selector) => [...document.querySelectorAll(selector)].filter((e) => e.checkVisibility()).map((e) => e.getBoundingClientRect())
+    const [title] = visible('[data-slot="panel-shell-header"] > :first-child')
+    return Math.min(...visible('[data-slot="window-chrome-actions"] button').map(({ left }) => left)) - title.right
+  })
+  await shot('landscape')
+  await page.setViewportSize({ width: 392, height: 800 })
+  expect(room >= 8, `${room} px`)
+  return `${room} px`
+})
 await step('follows the dark theme of the phone', async () => {
   await send('theme', { dark: true })
   await page.waitForFunction(() => document.documentElement.classList.contains('dark'))
