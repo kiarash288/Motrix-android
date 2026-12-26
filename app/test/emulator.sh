@@ -13,11 +13,20 @@ avdmanager create avd --name motrix --package "$image" --device pixel_6 <<< no >
 # Android 17 fills the usual size when it starts for the first time, and then restarts again and again.
 sed -i '/^disk.dataPartition.size/d' "$work/motrix.avd/config.ini"
 echo 'disk.dataPartition.size=12G' >> "$work/motrix.avd/config.ini"
-emulator -avd motrix -no-window -no-audio -no-boot-anim -no-snapshot -gpu software -memory 4096 > "$work/log" 2>&1 &
+graphics=()
+if [ "${api%.*}" -ge 37 ]; then
+  # Its display server crashes when it looks for the colours behind the
+  # navigation bar, unless the emulator lets it read pictures directly.
+  graphics=(-feature GLDirectMem,HasSharedSlotsHostMemoryAllocator)
+  sed -i '/^hw.mainKeys/d' "$work/motrix.avd/config.ini"
+  echo 'hw.mainKeys=yes' >> "$work/motrix.avd/config.ini"
+fi
+emulator -avd motrix -no-window -no-audio -no-boot-anim -no-snapshot -gpu software "${graphics[@]}" -memory 4096 > "$work/log" 2>&1 &
 emulator=$!
 trap 'kill $emulator 2> /dev/null || tail -40 "$work/log"; wait $emulator || true; rm -rf "$work"' EXIT
 
 report() {
+  grep -iE 'gpu|render|vulkan|feature' "$work/log" | head -20 || true
   tail -20 "$work/log"
   df -h "$work" | tail -1
   timeout 20 adb shell df -h /data || true

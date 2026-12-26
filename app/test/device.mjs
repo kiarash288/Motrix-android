@@ -448,7 +448,7 @@ await step('downloads wait for the network that the user wants', async () => {
   await becomes('downloading')
   await wifiOnly()
   try {
-    shell('svc wifi disable')
+    shell('su 0 svc wifi disable')
     await becomes('paused')
     await says(/android\.title=.*(Waiting for Wi-Fi|منتظر وای‌فای)/)
     expect(!/PARTIAL_WAKE_LOCK\s+'motrix:downloads'/.test(shell('dumpsys power')), 'the phone stays awake')
@@ -456,11 +456,11 @@ await step('downloads wait for the network that the user wants', async () => {
     await sleep(2_000)
     shot('waiting')
     shell('cmd statusbar collapse')
-    shell('svc data disable')
+    shell('su 0 svc data disable')
     await says(/android\.title=.*(Waiting for internet|منتظر اینترنت)/)
   } finally {
-    shell('svc data enable')
-    shell('svc wifi enable')
+    shell('su 0 svc data enable')
+    shell('su 0 svc wifi enable')
   }
   if (sdk >= 30) shell('su 0 cmd wifi connect-network AndroidWifi open || true')
   await becomes('downloading')
