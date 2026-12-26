@@ -178,6 +178,10 @@ class MainActivity : Activity() {
         pageReady = false
     }
 
+    private fun showWeb() {
+        if (api != null) status.visibility = View.GONE
+    }
+
     private fun closeWeb() {
         web?.let {
             root.removeView(it)
@@ -200,7 +204,9 @@ class MainActivity : Activity() {
                 if (isDestroyed || api !== target) return@runOnUiThread
                 cookie.onFailure { message.text = it.message }.onSuccess { value ->
                     CookieManager.getInstance().setCookie(target.origin, value) {
+                        // Draws behind the status until showWeb.
                         val view = web ?: createWeb().also { web = it }
+                        view.visibility = View.VISIBLE
                         view.loadUrl(target.origin + "/")
                     }
                 }
@@ -229,8 +235,8 @@ class MainActivity : Activity() {
             }
 
             override fun onPageFinished(view: WebView, url: String) {
-                status.visibility = View.GONE
-                view.visibility = View.VISIBLE
+                // The page says itself when it can be seen, unless it does not work; see Bridge.ready.
+                view.postDelayed(::showWeb, PAGE_PATIENCE)
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
@@ -254,7 +260,6 @@ class MainActivity : Activity() {
                 return true
             }
         }
-        visibility = View.INVISIBLE
         root.addView(this, 0, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 
@@ -369,6 +374,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun ready() = runOnUiThread {
             pageReady = true
+            showWeb()
             deliver()
         }
 
@@ -455,6 +461,8 @@ class MainActivity : Activity() {
         private const val REQUEST_STORAGE = 1
         private const val REQUEST_FILE = 2
         private const val MAX_TORRENT = 30 shl 20
+
+        private const val PAGE_PATIENCE = 8_000L
 
         /** The oldest browser that Motrix's interface is built for (Vite 8, Tailwind CSS 4). */
         private const val MIN_WEBVIEW = 111

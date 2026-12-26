@@ -11,7 +11,8 @@ import path from 'node:path'
 const [apk, shots] = process.argv.slice(2)
 const APP = 'app.motrix.android'
 const FOLDER = '/sdcard/Download/Motrix'
-const adb = (...args) => execFileSync('adb', args, { encoding: 'utf8', maxBuffer: 1 << 28, timeout: 90_000 })
+// Android 16 can take more than 90 seconds to install the app when it has just started.
+const adb = (...args) => execFileSync('adb', args, { encoding: 'utf8', maxBuffer: 1 << 28, timeout: args[0] === 'install' ? 300_000 : 90_000 })
 const shell = (command) => adb('shell', command).trim()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const until = async (what, fn, ms = 60_000) => {
@@ -35,10 +36,11 @@ const screen = () =>
   [...shell('F=/data/local/tmp/screen.xml; rm -f $F; uiautomator dump $F > /dev/null 2>&1; cat $F 2> /dev/null || true').matchAll(/<node ([^>]*)>/g)].map(([, node]) =>
     Object.fromEntries([...node.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, key, value]) => [key, unescape(value)])))
 const words = (nodes) => nodes.filter((node) => node.text).map((node) => node.text).join(' | ')
-const tap = ({ bounds }) => {
+const middle = ({ bounds }) => {
   const [left, top, right, bottom] = bounds.match(/\d+/g).map(Number)
-  shell(`input tap ${(left + right) >> 1} ${(top + bottom) >> 1}`)
+  return { x: (left + right) >> 1, y: (top + bottom) >> 1 }
 }
+const tap = (node) => shell(`input tap ${middle(node).x} ${middle(node).y}`)
 const button = (id) => (node) => node['resource-id'].endsWith(`/${id}`) && node.enabled === 'true'
 const shot = (name) => {
   if (!shots) return
@@ -59,7 +61,11 @@ const step = async (name, run) => {
   } catch (error) {
     failed++
     console.log(`FAIL ${name}: ${error.message}`)
-    try { shot(`failed-${name.replace(/\W+/g, '-')}`) } catch {}
+    try {
+      shot(`failed-${name.replace(/\W+/g, '-')}`)
+      console.log(`     on the screen: ${words(screen())}`)
+      if (shots) adb('pull', '/data/local/tmp/screen.xml', path.join(shots, `failed-${name.replace(/\W+/g, '-')}.xml`))
+    } catch {}
     return false
   }
 }
@@ -110,19 +116,20 @@ const server = http.createServer(async (req, res) => {
   const slow = req.url.includes('slow')
   const clip = /^\/clip\/([\w.]+)$/.exec(req.url)?.[1]
   const content = clip ? fs.readFileSync(path.join(clips, clip)) : body
-  const range = !slow && /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '')
+  const ranges = !req.url.includes('slow.bin')
+  const range = ranges && /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '')
   const from = range ? Number(range[1]) : 0
   const part = content.subarray(from, range?.[2] ? Number(range[2]) + 1 : undefined)
   res.writeHead(range ? 206 : 200, {
-    'content-type': TYPES[path.extname(clip ?? '')] ?? 'application/octet-stream', 'content-length': part.length, ...(!slow && { 'accept-ranges': 'bytes' }),
+    'content-type': TYPES[path.extname(clip ?? '')] ?? 'application/octet-stream', 'content-length': part.length, ...(ranges && { 'accept-ranges': 'bytes' }),
     ...(range && { 'content-range': `bytes ${from}-${from + part.length - 1}/${content.length}` }),
   })
   if (req.method === 'HEAD') return res.end()
   if (!slow) return res.end(part)
-  // About 15 seconds.
+  // About 15 seconds, or a quarter of an hour in which the notification rarely changes.
   for (let i = 0; i < part.length && !res.destroyed; i += 1 << 17) {
     res.write(part.subarray(i, i + (1 << 17)))
-    await sleep(300)
+    await sleep(req.url.includes('slower') ? 20_000 : 300)
   }
   res.end()
 })
@@ -147,6 +154,8 @@ const rpc = async (kind, name, ...args) => {
   expect(response.ok, `${name}: ${response.status} ${text}`)
   return text ? JSON.parse(text) : null
 }
+// The way the home screen does it. Android 13 and later then ask whether an app may show notifications.
+const launch = () => shell(`am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n ${APP}/.MainActivity`)
 const share = (text) => shell(`am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT '${text}' -n ${APP}/.MainActivity`)
 const finished = (name, ms) => until(`${name} is downloaded`, async () => {
   const task = (await rpc('query', 'listTasks')).find((t) => JSON.stringify(t).includes(name))
@@ -156,12 +165,31 @@ const finished = (name, ms) => until(`${name} is downloaded`, async () => {
 const engineReady = async () => (await (await fetch(`http://127.0.0.1:${rpc.port}/healthz`)).json()).engine?.state === 'ready'
 const openPage = async () => {
   const next = await Page.open()
-  return (await next.run(() => Boolean(window.MotrixAndroid && document.querySelector('[data-slot="sidebar-wrapper"]')))) && next
+  const drawn = await next.run(() => Boolean(window.MotrixAndroid && document.querySelector('[data-slot="sidebar-wrapper"]')))
+  return drawn && !screen().some((node) => node['resource-id'].endsWith('/status')) && next
 }
+const resumed = () => /ResumedActivity[^\n]*? ([\w.]+)\/[\w.$]+/.exec(shell('dumpsys activity activities | grep ResumedActivity'))?.[1]
 const programs = () => shell('ps -A -o ARGS').split('\n').filter((line) => /libnode\.so|libaria2c\.so/.test(line)).length
 const field = (text) => [...document.querySelectorAll('textarea, input')].some((e) => e.value.includes(text))
-const noDialog = () => ![...document.querySelectorAll('[role=dialog], [role=alertdialog]')].some((e) => e.getClientRects().length)
+const formClosed = () => !document.querySelector('[data-slot="add-task-form-footer"]')
 const back = () => shell('input keyevent KEYCODE_BACK')
+/** Opens the notifications and finds a button. Without a text to look for, in the one that stays while Motrix runs. */
+const notificationButton = (label, near = /^(No active downloads|دانلود فعالی نیست|↓ .*|دریافت .*)$/) =>
+  until(`the button ${label}`, async () => {
+    // Again each time, because a swipe can also close them.
+    shell('cmd statusbar expand-notifications')
+    await sleep(1_500)
+    const nodes = screen()
+    const found = nodes.find((node) => label.test(node.text))
+    if (found) return found
+    // The arrow is above the text or beside it, depending on the version. Below other notifications, the text may be out of sight.
+    const text = nodes.find((node) => near.test(node.text))
+    const distance = (arrow) => Math.abs(middle(arrow).y - middle(text).y)
+    const [arrow] = text ? nodes.filter(button('expand_button')).sort((a, b) => distance(a) - distance(b)) : []
+    if (arrow && arrow['content-desc'] !== 'Collapse') tap(arrow)
+    else if (nodes.length) shell('input swipe 500 1500 500 900 300')
+    await sleep(1_500)
+  }, 90_000)
 
 await step('install', () => {
   const answer = adb('install', apk).trim().split('\n').pop()
@@ -169,7 +197,7 @@ await step('install', () => {
   return answer
 })
 const running = await step('first start', async () => {
-  shell(`am start -W -n ${APP}/.MainActivity`)
+  launch()
   const seen = new Set()
   await until('the page', async () => {
     const nodes = screen()
@@ -189,11 +217,11 @@ const running = await step('first start', async () => {
     return (await engineReady()) && (!modern || (page = await openPage()))
   }, 180_000)
   shot('dashboard')
+  if (page && sdk >= 33) expect(await page.run(() => document.documentElement.lang === 'fa'), 'the page is not in the language of the app')
   const filter = /Seccomp:\s*(\d)/.exec(shell(`cat /proc/$(pidof ${APP})/status`))?.[1]
   return `${filter === '0' ? 'without' : 'with'} the system call filter, ${page ? await page.run(() => `${document.documentElement.lang} ${innerWidth}x${innerHeight}`) : 'no page'}`
 })
 if (!running) {
-  console.log(`on the screen: ${words(screen())}`)
   showLogs()
   process.exit(1)
 }
@@ -231,7 +259,7 @@ if (page) {
     shell(`am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d '${magnet}'`)
     await page.until('the form', field, magnet)
     back()
-    await page.until('the form closes', noDialog)
+    await page.until('the form closes', formClosed)
   })
   await step('torrent file from another app', async () => {
     const torrent = `d8:announce18:http://t.test/annc4:infod6:lengthi5e4:name9:hello.txt12:piece lengthi16384e6:pieces20:${'x'.repeat(20)}ee`
@@ -242,9 +270,15 @@ if (page) {
     await page.until('the file list', () => [...document.querySelectorAll('[role=dialog]')].some((e) => e.innerText.includes('hello.txt')))
     shot('torrent')
     back()
-    await page.until('the question', () => document.querySelector('[role=alertdialog]'))
-    await page.run(() => [...document.querySelectorAll('[role=alertdialog] button')].pop().click())
-    await page.until('the form closes', noDialog)
+    await page.until('the question', () => Boolean(document.querySelector('[data-slot="dialog-footer"]')))
+    await page.run(() => document.querySelector('[data-slot="dialog-footer"]').lastElementChild.click())
+    await page.until('the form closes', formClosed)
+  })
+  await step('motrix:// link', async () => {
+    shell(`am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d motrix://plugins`)
+    await page.until('the plugins', () => location.hash.startsWith('#/plugins'))
+    await sleep(1_500)
+    shot('plugins')
   })
   await step('dark theme of the phone', async () => {
     await page.run(() => window.motrixAndroid.receive('navigate', { path: '/downloads/all' }))
@@ -256,26 +290,37 @@ if (page) {
     await page.until('the light theme', () => !document.documentElement.classList.contains('dark'))
     shot('downloads')
   })
-  await step('phone settings', async () => {
-    await page.run(() => window.motrixAndroid.receive('navigate', { path: '/settings' }))
-    await page.until('the card', () => document.querySelector('[data-android-card]'))
-    shot('settings')
-    await page.run(() => document.querySelector('[data-android-card]').click())
-    const lan = await until('the screen', () => screen().find((node) => /other devices|دستگاه‌های دیگر/.test(node.text)))
-    shot('phone-settings')
-    tap(lan)
-    // Ports 18700 (490C) and 16801 (41A1) open to the network after the restart.
-    const sockets = () => shell('cat /proc/net/tcp /proc/net/tcp6')
-    await until('access from other devices', () => /\b0+:490C .* 0A /.test(sockets()) && /\b0+:41A1 .* 0A /.test(sockets()))
-    shot('phone-settings-lan')
-    const address = await until('the address', () => /http:\/\/[\d.]+:18700/.exec(screen().map((node) => node.text).join('\n'))?.[0])
-    tap(lan)
-    await until('no access', () => /0100007F:490C .* 0A /.test(sockets()) && !/\b0+:(490C|41A1) .* 0A /.test(sockets()))
-    back()
-    page = await until('the page', openPage)
-    return address
+  if (sdk >= 31) await step('colour of the wallpaper', async () => {
+    await rpc('command', 'updateSettings', { app: { sidebarColor: 'auto' } })
+    await page.until('the colour', () => Boolean(document.documentElement.style.getPropertyValue('--sidebar-hue')))
+    shot('colour')
+    await rpc('command', 'updateSettings', { app: { sidebarColor: 'cyan' } })
+    return page.run(() => document.documentElement.style.getPropertyValue('--system-accent-color'))
   })
 }
+await step('phone settings', async () => {
+  if (page) {
+    await page.run(() => window.motrixAndroid.receive('navigate', { path: '/settings' }))
+    await page.until('the card', () => Boolean(document.querySelector('[data-android-card]')))
+    shot('settings')
+    await page.run(() => document.querySelector('[data-android-card]').click())
+  } else shell(`su 0 am start -n ${APP}/.PhoneSettingsActivity`)
+  const lan = await until('the screen', () => screen().find((node) => /other devices|دستگاه‌های دیگر/.test(node.text)))
+  shot('phone-settings')
+  tap(lan)
+  // Ports 18700 (490C) and 16801 (41A1) open to the network after the restart.
+  const sockets = () => shell('cat /proc/net/tcp /proc/net/tcp6')
+  await until('access from other devices', () => /\b0+:490C .* 0A /.test(sockets()) && /\b0+:41A1 .* 0A /.test(sockets()))
+  shot('phone-settings-lan')
+  const address = await until('the address', () => /http:\/\/[\d.]+:18700/.exec(screen().map((node) => node.text).join('\n'))?.[0])
+  tap(screen().find((node) => /^(Start when the phone starts|اجرا هنگام روشن شدن گوشی)$/.test(node.text)))
+  tap(lan)
+  await until('no access', () => /0100007F:490C .* 0A /.test(sockets()) && !/\b0+:(490C|41A1) .* 0A /.test(sockets()))
+  back()
+  if (page) page = await until('the page', openPage)
+  else await until('the engine', engineReady)
+  return address
+})
 await step('downloads continue in the background', async () => {
   await rpc('command', 'createTask', { type: 'http', uris: [`${web}/slow.bin`], saveDir: '/storage/emulated/0/Download/Motrix' })
   shell('input keyevent KEYCODE_HOME')
@@ -286,6 +331,68 @@ await step('downloads continue in the background', async () => {
   shell('cmd statusbar collapse')
   await finished('slow.bin')
   await until('the phone may sleep again', () => !/PARTIAL_WAKE_LOCK\s+'motrix:downloads'/.test(shell('dumpsys power')), 10_000)
+})
+await step('buttons of the notification', async () => {
+  const { taskId } = await rpc('command', 'createTask', { type: 'http', uris: [`${web}/slower.bin`], connections: 1, saveDir: '/storage/emulated/0/Download/Motrix' })
+  const becomes = (status) => until(status, async () => (await rpc('query', 'getTaskDetail', taskId)).status === status, 20_000)
+  await becomes('downloading')
+  tap(await notificationButton(/^(Pause all|توقف همه)$/i))
+  await becomes('paused')
+  tap(await notificationButton(/^(Resume all|ادامهٔ همه)$/i))
+  await becomes('downloading')
+  // Asks first, because a download is running.
+  tap(await notificationButton(/^(quit|خروج)$/i))
+  const stay = await until('the question', () => screen().find((node) => /^(cancel|لغو)$/i.test(node.text)))
+  shot('quit-question')
+  tap(stay)
+  await notificationButton(/^(Pause all|توقف همه)$/i)
+  shell('cmd statusbar collapse')
+  expect(programs() >= 2, 'Motrix stopped')
+  await rpc('command', 'removeTask', { taskId, deleteWithFiles: true })
+})
+await step('opens a finished file and its folder in other apps', async () => {
+  const other = async (name) => {
+    const app = await until('the other app', () => resumed() !== APP && resumed())
+    await sleep(1_500)
+    shot(name)
+    launch()
+    await until('Motrix', () => resumed() === APP)
+    return app
+  }
+  launch()
+  await rpc('command', 'createTask', { type: 'http', uris: [`${web}/clip/video.mp4`], saveDir: '/storage/emulated/0/Download/Motrix' })
+  const { id } = await finished('video.mp4')
+  tap(await notificationButton(/^(open file|باز کردن فایل)$/i, /video\.mp4/))
+  const apps = [await other('open-file')]
+  if (page) {
+    page = await until('the page', openPage)
+    // What the button "Open folder" in the page does.
+    const answer = await page.run(async (taskId) => (await fetch('/rpc/command/command%3ArevealInFolder', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ args: [{ taskId }] }),
+    })).text(), id)
+    expect(JSON.parse(answer).targetExists, answer)
+    apps.push(await other('open-folder'))
+    page = await until('the page', openPage)
+  }
+  return apps.join(', ')
+})
+await step('tracker lists and a plugin from the store', async () => {
+  const { totalFetched } = await rpc('command', 'syncTrackers')
+  expect(totalFetched > 0, 'no trackers')
+  const known = new Set((await rpc('query', 'listPlugins')).map((plugin) => plugin.id ?? plugin.manifest?.id))
+  const store = await until('the store', async () => {
+    const plugins = await rpc('query', 'listRegistryPlugins')
+    expect(plugins.length, JSON.stringify(await rpc('query', 'getRegistryStatus')))
+    return plugins
+  })
+  const wanted = store.find((plugin) => plugin.compatible && !known.has(plugin.id))
+  expect(wanted, `nothing to install among ${store.length} plugins`)
+  const staged = await rpc('command', 'installPlugin', { sourceType: 'registry', pluginId: wanted.id })
+  expect(staged.committed || staged.stagingId, JSON.stringify(staged))
+  if (!staged.committed) await rpc('command', 'confirmPluginInstall', { stagingId: staged.stagingId, grants: {} })
+  expect(JSON.stringify(await rpc('query', 'listPlugins')).includes(wanted.id), 'the plugin is not in the list')
+  await rpc('command', 'uninstallPlugin', { pluginId: wanted.id })
+  return `${totalFetched} trackers, ${store.length} plugins, ${wanted.id}`
 })
 await step('yt-dlp and FFmpeg install and save a video with its sound', async () => {
   for (const command of ['installYtdlp', 'installFfmpeg']) {
@@ -308,21 +415,34 @@ await step('yt-dlp and FFmpeg install and save a video with its sound', async ()
 })
 await step('quit from the notification', async () => {
   expect(programs() >= 2, `only ${programs()} programs were running`)
-  shell('cmd statusbar expand-notifications')
-  const quit = await until('the button', () => {
-    const nodes = screen()
-    const found = nodes.find((node) => /^(quit|خروج)$/i.test(node.text))
-    if (!found) nodes.filter(button('expand_button')).forEach(tap)
-    return found
-  }, 30_000)
+  const quit = await notificationButton(/^(quit|خروج)$/i)
   shot('quit')
   tap(quit)
   await until('all programs end', () => programs() === 0, 20_000)
   shell('cmd statusbar collapse')
 })
+await step('starts and stops with the quick settings tile', async () => {
+  const tile = `${APP}/.MotrixTile`
+  shell(`cmd statusbar add-tile ${tile}`)
+  await sleep(2_000)
+  shell(`cmd statusbar click-tile ${tile}`)
+  await until('all programs start', () => programs() >= 2, 30_000)
+  await until('the engine', engineReady)
+  shell('cmd statusbar expand-settings')
+  await sleep(2_000)
+  shot('tile')
+  shell('cmd statusbar collapse')
+  shell(`cmd statusbar click-tile ${tile}`)
+  await until('all programs end', () => programs() === 0, 20_000)
+  shell(`cmd statusbar remove-tile ${tile}`)
+})
+await step('starts with the phone', async () => {
+  shell(`su 0 am broadcast -a android.intent.action.BOOT_COMPLETED -p ${APP}`)
+  await until('all programs start', () => programs() >= 2, 30_000)
+})
 await step('closes itself in the background, and comes back', async () => {
   const open = async () => {
-    shell(`am start -W -n ${APP}/.MainActivity`)
+    launch()
     await until('the engine', engineReady)
     if (modern) page = await until('the page', openPage)
   }
@@ -334,6 +454,8 @@ await step('closes itself in the background, and comes back', async () => {
   return `${(await rpc('query', 'listTasks')).length} downloads in the list`
 })
 
+const slowNames = adb('logcat', '-d', '-v', 'time', '-s', 'MotrixDns:V').split('\n').filter((line) => line.includes('MotrixDns'))
+if (slowNames.length) console.log(`     names: ${slowNames.length} slow answers\n${slowNames.slice(0, 20).join('\n')}`)
 const crashes = adb('logcat', '-d', '-b', 'crash').split('\n').filter((line) => line.includes(APP))
 await step('no crashes', () => expect(crashes.length === 0, crashes.join('\n')))
 if (failed) showLogs()

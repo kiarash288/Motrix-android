@@ -2,6 +2,7 @@ package app.motrix.android
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -43,6 +44,7 @@ class PhoneSettings : PreferenceFragment(), SharedPreferences.OnSharedPreference
         super.onCreate(savedInstanceState)
         prefs = Prefs(activity)
         addPreferencesFromResource(R.xml.phone_settings)
+        preference("notifications").setOnPreferenceClickListener { openNotificationSettings() }
         preference("battery").setOnPreferenceClickListener { askForBattery() }
         preference("password").setOnPreferenceClickListener { copyPassword() }
         preference("log").setOnPreferenceClickListener { shareLog() }
@@ -63,6 +65,8 @@ class PhoneSettings : PreferenceFragment(), SharedPreferences.OnSharedPreference
     }
 
     private fun refresh() {
+        val notifies = activity.system<NotificationManager>().areNotificationsEnabled()
+        preference("notifications").setSummary(if (notifies) R.string.notifications_on else R.string.notifications_off)
         val exempt = activity.system<PowerManager>().isIgnoringBatteryOptimizations(activity.packageName)
         preference("battery").setSummary(if (exempt) R.string.battery_ok else R.string.battery_summary)
         val address = Lan.address(activity)
@@ -81,6 +85,11 @@ class PhoneSettings : PreferenceFragment(), SharedPreferences.OnSharedPreference
     override fun onSharedPreferenceChanged(store: SharedPreferences?, key: String?) {
         if (key == Prefs.LAN_ACCESS) MotrixService.send(activity, MotrixService.ACTION_RESTART)
         refresh()
+    }
+
+    private fun openNotificationSettings(): Boolean {
+        startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName))
+        return true
     }
 
     @SuppressLint("BatteryLife")

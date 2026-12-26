@@ -110,14 +110,21 @@ function findStrip() {
 }
 const strip = findStrip()
 
-// Two things in musl that Android does not put up with. `mark` finds the spot in
-// the machine code, `bytes` go right after it.
+// Three things in musl and aria2 that do not go together with Android. `mark` finds
+// the spot in the machine code, `bytes` go right after it.
 const ANDROID_FIXES = {
   // accept() is refused with SIGSYS. accept4() is not, and the unused arguments
   // that musl passes to accept() are what accept4() wants: no flags.
   accept: {
     'arm64-v8a': { mark: /\x06\0\x80\xd2\x05\0\x80\xd2\x04\0\x80\xd2[^]{4}(?=\x40\x19\x80\xd2)/g, bytes: '401e80d2' }, // mov x0, #242
     x86_64: { mark: /\x6a\0\x45\x31\xc9\x45\x31\xc0[^]{3}\xbf(?=\x2b\0\0\0)/g, bytes: '20010000' }, // mov $288, %edi
+  },
+  // The engine lists the network addresses once, when it starts, and never asks
+  // for the address of a server if there were none: the phone was offline, or
+  // Android refused (Android 16 does). Without this check it always asks.
+  network: {
+    'arm64-v8a': { mark: /(?=\xff\x43\x08\xd1\xfd\x7b\0\xa9[^]{68}\x83\xd1\x80\x52)/g, bytes: 'c0035fd6' }, // ret
+    x86_64: { mark: /(?=\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x55\x41\x54\x53\x48\x81\xec\xd8\x01\0\0[^]{29}\x8d\x05[^]{4}\xb9\x8c\x06\0\0)/g, bytes: 'c3' }, // ret
   },
   // A refused call kills the process while SIGSYS is blocked, so shim.c cannot
   // answer it. musl makes one (membarrier, until Android 9) when it loads a library
@@ -160,7 +167,7 @@ for (const abi of abis) {
   await put(library('libz'), 'libzlib.so') // for yt-dlp
   await put(path.join(root, 'usr/lib/libgcc_s.so.1'), 'libgcc.so')
   await put(path.join(root, 'app/bin/aria2c'), 'libaria2c.so')
-  await fixForAndroid(path.join(libs, 'libaria2c.so'), abi, 'accept')
+  await fixForAndroid(path.join(libs, 'libaria2c.so'), abi, 'accept', 'network')
   await put(path.join(root, 'app/node_modules/better-sqlite3/prebuilds', target.sqlite), 'libbettersqlite3.so')
 
   const compile = (name, input, ...flags) =>

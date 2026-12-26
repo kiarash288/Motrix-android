@@ -10,9 +10,9 @@ export ANDROID_AVD_HOME=$work
 image="system-images;android-$api;google_apis;x86_64"
 sdkmanager --install platform-tools emulator "$image" < <(yes 2> /dev/null) > /dev/null
 avdmanager create avd --name motrix --package "$image" --device pixel_6 <<< no > /dev/null
-emulator -avd motrix -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 > "$work/log" 2>&1 &
+emulator -avd motrix -no-window -no-audio -no-boot-anim -no-snapshot -gpu software -memory 4096 > "$work/log" 2>&1 &
 emulator=$!
-trap 'kill $emulator 2> /dev/null; wait $emulator || true; rm -rf "$work"' EXIT
+trap 'kill $emulator 2> /dev/null || tail -40 "$work/log"; wait $emulator || true; rm -rf "$work"' EXIT
 
 booted() {
   for _ in {1..150}; do
@@ -24,16 +24,21 @@ booted() {
   return 1
 }
 booted
+grep -m1 version "$work/log" || true
 
 # The x86_64 programs still make system calls that phones never had and that
 # Android refuses to apps. Starts Android again without that filter, but with
 # SELinux on. runtime/test/e2e.mjs tries the programs for phones with the filter.
-adb root
-until [ "$(timeout 10 adb shell id -u 2> /dev/null)" = 0 ]; do sleep 1; done
+become() { # root|unroot <user id>
+  until [ "$(timeout 10 adb shell id -u 2> /dev/null)" = "$2" ]; do
+    timeout 20 adb "$1" || true # adb loses the connection now and then after a start
+    sleep 2
+  done
+}
+become root 0
 adb shell 'setenforce 0; stop; setprop sys.boot_completed 0; start'
 booted
 adb shell setenforce 1
-adb unroot
-until [ "$(timeout 10 adb shell id -u 2> /dev/null)" = 2000 ]; do sleep 1; done
+become unroot 2000
 
 timeout 900 node "$(dirname "$0")/device.mjs" "$apk" ${shots:+"$shots"}

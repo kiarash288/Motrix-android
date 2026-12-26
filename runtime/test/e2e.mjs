@@ -6,13 +6,14 @@
 // ANDROID_API=36 uses the filter of a newer Android than 8.0, the strictest.
 // TOOLS=1 also installs yt-dlp and FFmpeg from the internet and saves a video with them.
 // The other processor type needs qemu-user with binfmt and runs without the
-// filter and the torrent.
+// filter, the speed limits and the torrents.
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import dgram from 'node:dgram'
 import dns from 'node:dns/promises'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -56,7 +57,8 @@ await new Promise((r) => dnsServer.bind(0, '127.0.0.1', r))
 
 const body = randomBytes(9 * 1024 * 1024)
 const TYPES = { '.html': 'text/html', '.mpd': 'application/dash+xml', '.mp4': 'video/mp4', '.m4a': 'audio/mp4' }
-const files = http.createServer((req, res) => {
+let sent = 0
+const files = http.createServer(async (req, res) => {
   const clip = /^\/clip\/([\w.]+)$/.exec(req.url)?.[1]
   const content = clip ? fs.readFileSync(path.join(here, 'clip', clip)) : body
   const range = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '')
@@ -66,7 +68,15 @@ const files = http.createServer((req, res) => {
     'accept-ranges': 'bytes', 'content-type': TYPES[path.extname(clip ?? '')] ?? 'application/octet-stream', 'content-length': to - from + 1,
     ...(range ? { 'content-range': `bytes ${from}-${to}/${content.length}` } : {}),
   })
-  res.end(req.method === 'HEAD' ? undefined : content.subarray(from, to + 1))
+  if (req.method === 'HEAD' || !req.url.startsWith('/slow/')) return res.end(req.method === 'HEAD' ? undefined : content.subarray(from, to + 1))
+  // At most 2 MB/s for each connection.
+  for (let at = from; at <= to && !res.destroyed; at += 1 << 16) {
+    const part = content.subarray(at, Math.min(at + (1 << 16), to + 1))
+    res.write(part)
+    sent += part.length
+    await sleep(32)
+  }
+  res.end()
 })
 await new Promise((r) => files.listen(0, '127.0.0.1', r))
 
@@ -120,8 +130,16 @@ const [command, ...args] = [
   ...filter, loader, '--library-path', libs, '--preload', shim,
   native('libnode.so'), '--require', path.join(app, 'preload.cjs'), `${app}/dist/server/index.mjs`,
 ]
-const server = spawn(command, args, { env: { ...env, PATH: process.env.PATH }, stdio: ['pipe', log, log] })
-const exited = new Promise((r) => server.on('exit', (code, signal) => r({ code, signal })))
+let server
+let exited
+const start = async () => {
+  const started = Date.now()
+  server = spawn(command, args, { env: { ...env, PATH: process.env.PATH }, stdio: ['pipe', log, log], detached: true })
+  exited = new Promise((r) => server.on('exit', (code, signal) => r({ code, signal })))
+  await until('server', async () => (await (await fetch(`${origin}/healthz`)).json()).engine?.state === 'ready')
+  await listen()
+  return `${Date.now() - started} ms`
+}
 
 const origin = `http://127.0.0.1:${PORT}`
 const rpc = async (kind, name, ...args) => {
@@ -133,43 +151,86 @@ const rpc = async (kind, name, ...args) => {
   return text ? JSON.parse(text) : null
 }
 
-// A small swarm on this computer: a tracker, and the same engine as the seeder.
-const torrent = async () => {
+const hash = (data) => createHash('sha256').update(data).digest('hex')
+const saved = (task) => task?.status === 'completed' && hash(fs.readFileSync(task.finalPath)) === hash(body)
+const finished = (taskId, ms) => until('download', async () => {
+  const task = await rpc('query', 'getTaskDetail', taskId)
+  return ['completed', 'seeding', 'error'].includes(task.status) && task
+}, ms)
+
+// Speed limit, and the second limit that the snail button switches on.
+const limits = async () => {
+  const apply = async (speedLimit) => {
+    await rpc('command', 'updateSettings', { speedLimit })
+    return (await rpc('query', 'getSpeedLimitState')).effective.download
+  }
+  const applied = [await apply({ base: { download: 4 << 20 }, alt: { download: 2 << 20 } }), await apply({ turtle: 'on' })]
+  const started = Date.now()
+  const done = await add(`http://files.test:${files.address().port}/sample-limit.bin`)
+  const seconds = (Date.now() - started) / 1000
+  applied.push(await apply({ turtle: 'off', base: { download: 0 } }))
+  // At 2 MB/s the file takes 4.5 seconds.
+  check('speed limits', applied.join() === `${4 << 20},${2 << 20},0` && saved(done) && seconds > 3, `${seconds.toFixed(1)} s`)
+}
+// Android ends an app without a warning when it needs the memory.
+const killed = async () => {
+  const { taskId } = await rpc('command', 'createTask', { type: 'http', uris: [`http://files.test:${files.address().port}/slow/sample-killed.bin`], saveDir })
+  await until('half of the file', async () => sent > body.length / 2)
+  process.kill(-server.pid, 'SIGKILL')
+  await exited
+  const again = await start()
+  check('a download survives the end of the app', saved(await finished(taskId)), `${again}, ${(sent / body.length).toFixed(2)} times the file`)
+}
+// A small swarm on this computer: a tracker, and the same engine as the seeder. Motrix makes the torrent.
+const torrents = async () => {
   const bencode = (v) => Buffer.isBuffer(v) ? Buffer.concat([Buffer.from(`${v.length}:`), v])
-    : typeof v === 'string' ? bencode(Buffer.from(v))
     : typeof v === 'number' ? Buffer.from(`i${v}e`)
-    : Buffer.concat([Buffer.from('d'), ...Object.keys(v).sort().flatMap((k) => [bencode(k), bencode(v[k])]), Buffer.from('e')])
+    : Buffer.concat([Buffer.from('d'), ...Object.keys(v).sort().flatMap((k) => [bencode(Buffer.from(k)), bencode(v[k])]), Buffer.from('e')])
   const seedPort = 18095
-  const peer = Buffer.from([127, 0, 0, 1, seedPort >> 8, seedPort & 255])
-  const tracker = http.createServer((_, res) => res.end(bencode({ interval: 60, peers: peer })))
+  const peers = Buffer.from([127, 0, 0, 1, seedPort >> 8, seedPort & 255])
+  const tracker = http.createServer((_, res) => res.end(bencode({ interval: 60, peers })))
   await new Promise((r) => tracker.listen(0, '127.0.0.1', r))
-  const size = 256 * 1024
-  const pieces = []
-  for (let i = 0; i < body.length; i += size) pieces.push(createHash('sha1').update(body.subarray(i, i + size)).digest())
-  const meta = bencode({
-    announce: `http://127.0.0.1:${tracker.address().port}/announce`,
-    info: { length: body.length, name: 'sample-torrent.bin', 'piece length': size, pieces: Buffer.concat(pieces) },
+  const announce = `http://127.0.0.1:${tracker.address().port}/announce`
+  const seed = path.join(shared, 'Seed')
+  const source = path.join(seed, 'sample-torrent.bin')
+  fs.mkdirSync(seed)
+  fs.writeFileSync(source, body)
+  const creator = (at, data) => fetch(`${origin}/api/torrent-creator${at}`, {
+    headers: { authorization: `Bearer ${token}`, origin, 'content-type': 'application/json' }, ...(data && { method: 'POST', body: JSON.stringify(data) }),
   })
-  const seed = dir('seed')
-  fs.writeFileSync(path.join(seed, 'sample-torrent.bin'), body)
+  const { id } = await (await creator('', { source: { path: source, kind: 'file' }, options: { trackers: [announce] } })).json()
+  const { result } = await until('new torrent', async () => { const job = await (await creator(`/${id}`)).json(); return job.state === 'ready' && job })
+  const meta = Buffer.from(await (await creator(`/${id}/export`, { seed: false })).arrayBuffer())
+  check('makes a torrent', result.totalSize === body.length && meta.includes(announce), `${result.name} ${result.infoHash}`)
   fs.writeFileSync(path.join(work, 'sample.torrent'), meta)
   const seeder = spawn(native('libaria2c.so'), [
     `--dir=${seed}`, `--listen-port=${seedPort}`, '--check-integrity=true', '--seed-ratio=0.0', '--enable-dht=false',
     '--no-conf=true', path.join(work, 'sample.torrent'),
   ], { stdio: 'ignore' })
   try {
-    const before = new Set((await rpc('query', 'listTasks')).map((t) => t.id))
-    const made = await rpc('command', 'createTask', {
-      type: 'bt', payload: { kind: 'torrent-base64', base64: meta.toString('base64') }, saveDir, selectedFiles: [0],
-    })
-    if (process.env.VERBOSE) console.log(JSON.stringify(made).slice(0, 600))
     const file = path.join(saveDir, 'sample-torrent.bin')
-    await until('torrent', async () => {
-      const task = (await rpc('query', 'listTasks')).find((t) => !before.has(t.id))
-      if (process.env.VERBOSE) console.log(task?.status, task?.errorMessage ?? '')
-      return fs.existsSync(file) && fs.readFileSync(file).equals(body)
-    })
-    check('torrent finishes', true)
+    const create = (payload, more) => rpc('command', 'createTask', { type: 'bt', payload, saveDir, ...more })
+    const magnet = { kind: 'magnet', uri: `magnet:?xt=urn:btih:${result.infoHash}&tr=${encodeURIComponent(announce)}` }
+    const ways = {
+      torrent: () => create({ kind: 'torrent-base64', base64: meta.toString('base64') }, { selectedFiles: [0] }),
+      'magnet link': async () => {
+        const { taskId } = await create(magnet)
+        const { torrentBase64 } = await until('list of files', async () => hear('event:magnetFileSelection').find((x) => x.taskId === taskId))
+        return create({ kind: 'torrent-base64', base64: torrentBase64 }, { selectedFiles: [0], existingTaskId: taskId })
+      },
+      'magnet link without a choice of files': async () => {
+        await rpc('command', 'updateSettings', { app: { magnetFileSelection: false } })
+        return create(magnet)
+      },
+    }
+    for (const [name, begin] of Object.entries(ways)) {
+      const { taskId } = await begin()
+      const { errorMessage } = await finished(taskId)
+      const copies = (await rpc('query', 'listTasks')).filter((task) => task.infoHash === result.infoHash).length
+      check(`${name} finishes`, copies === 1 && fs.readFileSync(file).equals(body), errorMessage ?? `${copies} in the list`)
+      await rpc('command', 'removeTask', { taskId, deleteWithFiles: true })
+      await until('files are gone', async () => !fs.existsSync(file))
+    }
   } finally {
     seeder.kill()
     tracker.close()
@@ -216,23 +277,15 @@ const add = async (url) => {
   })
 }
 try {
-  const started = Date.now()
-  const health = await until('server', async () => {
-    const h = await (await fetch(`${origin}/healthz`)).json()
-    return h.engine?.state === 'ready' && h
-  })
-  check('server and engine start', health.ok, `${Date.now() - started} ms`)
-  await listen()
+  check('server and engine start', true, await start())
   const url = `http://files.test:${files.address().port}/sample.bin`
   for (const round of [1, 2]) {
     const done = await add(url)
-    const hash = (b) => createHash('sha256').update(b).digest('hex')
-    const file = done.finalPath || done.diskPath
-    check(`download ${round} finishes`, done.status === 'completed' && hash(fs.readFileSync(file)) === hash(body), `${path.basename(file ?? '')} ${done.errorMessage ?? ''}`)
+    check(`download ${round} finishes`, saved(done), `${path.basename(done.finalPath ?? '')} ${done.errorMessage ?? ''}`)
   }
-  // The phone may sleep again when nothing is left to do.
+  // The phone may sleep again as soon as nothing is left to do.
   const busy = () => hear('event:statsUpdated').map((stats) => stats.busyTasks)
-  await until('rest', async () => busy().at(-1) === 0)
+  await until('rest', async () => busy().at(-1) === 0, 3000)
   check('tells the phone when to stay awake', busy().some((count) => count > 0))
   const before = await rpc('query', 'getSettings')
   await rpc('command', 'updateSettings', { engine: { dnsMode: 'engine' }, app: { checkForUpdatesOnLaunch: false } })
@@ -250,8 +303,12 @@ try {
   await rpc('command', 'updateSettings', { app: { notifyOnComplete: true } })
   check('proxy of the phone', JSON.stringify(await rpc('query', 'getSystemProxy')) === JSON.stringify(proxy))
   const update = await rpc('command', 'installBuiltinUpdate', { pluginId: 'motrix.url-resolver' }).catch((e) => e.message)
-  check('built-in plugins can be updated', Boolean(update.networkError) || /builtin_entry_missing/.test(update), JSON.stringify(update))
-  if (!emulated) await torrent()
+  check('built-in plugins can be updated', Boolean(update.networkError) || /builtin_(entry_missing|not_newer)/.test(update), JSON.stringify(update))
+  if (!emulated) {
+    await limits()
+    await torrents()
+    await killed()
+  }
   const nat = await rpc('query', 'getNatStatus')
   check('port mapping reports its state', typeof nat?.state === 'string', nat?.state)
   if (gateway) {
@@ -286,15 +343,21 @@ try {
   } else {
     check('closing after downloads can be stopped', ['waiting', 'countdown'].includes(chosen.phase) && closing.deadline > Date.now() && (await completion(false)).phase === 'off')
   }
-  check('no temporary files stay', fs.readdirSync(saveDir).every((f) => /^sample/.test(f)), fs.readdirSync(saveDir).join(' '))
+  check('no temporary files stay', fs.readdirSync(saveDir).every((f) => /^sample|\.torrent$/.test(f)), fs.readdirSync(saveDir).join(' '))
 } catch (error) {
   check('run', false, error.message)
   console.log(fs.readFileSync(path.join(work, 'server.log'), 'utf8').split('\n').slice(-25).map((l) => l.slice(0, 700)).join('\n'))
 } finally {
+  // Browsers keep spare connections open that they have not used yet.
+  const spare = net.connect(PORT, '127.0.0.1')
+  await new Promise((resolve) => spare.on('connect', resolve).on('error', resolve))
+  await sleep(200)
+  const from = Date.now()
   server.stdin.end()
   const end = await Promise.race([exited, sleep(15000).then(() => null)])
-  check('server stops when the app goes away', end?.code === 0, JSON.stringify(end))
+  check('server stops when the app goes away', end?.code === 0, `${JSON.stringify(end)} ${Date.now() - from} ms`)
   if (!end) server.kill('SIGKILL')
-  if (mount) spawn('fusermount3', ['-uz', shared]).on('exit', () => process.exit())
-  else process.exit()
+  if (mount) spawnSync('fusermount3', ['-uz', shared])
+  if (!process.exitCode) fs.rmSync(work, { recursive: true, force: true })
+  process.exit()
 }

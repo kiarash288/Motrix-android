@@ -8,15 +8,18 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.CancellationSignal
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.DataInputStream
 import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.Executors
 
 /** Follows the active network and writes its addresses down for the server. */
@@ -148,23 +151,40 @@ class DnsForwarder(private val servers: () -> List<InetAddress>) {
     }
 
     private fun forward(question: ByteArray): ByteArray? {
-        for (server in servers().ifEmpty { FALLBACK }) {
-            try {
-                DatagramSocket().use { upstream ->
-                    upstream.soTimeout = 2_500
-                    upstream.connect(server, 53)
-                    upstream.send(DatagramPacket(question, question.size))
-                    val packet = DatagramPacket(ByteArray(4096), 4096)
-                    upstream.receive(packet)
-                    if (packet.length >= 12 && packet.data[0] == question[0] && packet.data[1] == question[1]) {
-                        return packet.data.copyOf(packet.length)
-                    }
-                }
-            } catch (_: Exception) {
-                // Try the next server.
-            }
+        val asked = servers().ifEmpty { FALLBACK }
+        val started = SystemClock.elapsedRealtime()
+        val answer = runCatching { ask(question, asked) }.getOrNull()
+        val time = SystemClock.elapsedRealtime() - started
+        if (time > 1_000) Log.w(TAG, "${if (answer == null) "no answer" else "answer"} from $asked after $time ms")
+        return answer
+    }
+
+    /** Asks all servers at once, because the first one may be slow or out of order. */
+    private fun ask(question: ByteArray, asked: List<InetAddress>): ByteArray? = DatagramSocket().use { upstream ->
+        for (server in asked) runCatching { upstream.send(DatagramPacket(question, question.size, server, 53)) }
+        upstream.soTimeout = 5_000
+        var refusal: ByteArray? = null
+        repeat(asked.size) {
+            val packet = DatagramPacket(ByteArray(4096), 4096)
+            if (runCatching { upstream.receive(packet) }.isFailure) return refusal
+            val answer = packet.data.copyOf(packet.length)
+            val fits = answer.size >= 12 && answer[0] == question[0] && answer[1] == question[1]
+            if (!fits || packet.address !in asked) return@repeat
+            val cut = answer[2].toInt() and 2 != 0
+            if (cut) return askForLong(question, packet.address)
+            // The server failed (2) or refused (5). Another one may know.
+            if (answer[3].toInt() and 15 !in setOf(2, 5)) return answer
+            refusal = answer
         }
-        return null
+        refusal
+    }
+
+    /** Asks again over TCP, because the answer did not fit into one packet. */
+    private fun askForLong(question: ByteArray, server: InetAddress): ByteArray = Socket().use { upstream ->
+        upstream.soTimeout = 2_500
+        upstream.connect(InetSocketAddress(server, 53), 2_500)
+        upstream.getOutputStream().write(byteArrayOf((question.size shr 8).toByte(), question.size.toByte()) + question)
+        DataInputStream(upstream.getInputStream()).run { ByteArray(readUnsignedShort()).also(::readFully) }
     }
 
     private companion object {
