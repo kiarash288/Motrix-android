@@ -53,8 +53,42 @@ index 0000000..5dec4b9
 +    await new Promise((resolve) => setTimeout(resolve, 500))
 +  }
 +}
+diff --git a/src/core/download/segment-downloader.test.ts b/src/core/download/segment-downloader.test.ts
+index 51f88f4..9303f93 100644
+--- a/src/core/download/segment-downloader.test.ts
++++ b/src/core/download/segment-downloader.test.ts
+@@ -197,6 +197,29 @@ describe('SegmentDownloader', () => {
+     await run
+   })
+ 
++  it('notices the end of a segment that arrives together with its gid', async () => {
++    const fake: ReturnType<typeof makeFakeAria2> = makeFakeAria2({
++      addUriDelay: async (gid) => {
++        if (gid === 'gid1') fake.fireError(gid)
++        else fake.fireComplete(gid)
++      },
++    })
++    const dl = new SegmentDownloader({
++      aria2: fake.aria2,
++      tmpDir: TMP,
++      pollScheduler: neverSchedule,
++    })
++    const { partPaths } = await dl.run(
++      makePlan({
++        segments: [{ url: 'https://cdn/1' }, { url: 'https://cdn/2' }],
++      }),
++      {},
++      () => {}
++    )
++    expect(partPaths).toHaveLength(2)
++    expect(fake.addUriCalls).toHaveLength(3)
++  })
++
+   it('serializes polls and discards a response for a job completed during the request', async () => {
+     const fake = makeFakeAria2()
+     const clock = makeManualScheduler()
 diff --git a/src/core/download/segment-downloader.ts b/src/core/download/segment-downloader.ts
-index 40a790c..2272255 100644
+index 40a790c..ade45bb 100644
 --- a/src/core/download/segment-downloader.ts
 +++ b/src/core/download/segment-downloader.ts
 @@ -6,6 +6,7 @@ import type {
@@ -74,7 +108,46 @@ index 40a790c..2272255 100644
  const PAD = 6 // e.g. "000042.seg"
  /** Byte-progress poll cadence — one tellStatus RPC per active gid per tick. */
  const DEFAULT_POLL_INTERVAL_MS = 700
-@@ -416,6 +419,12 @@ export class SegmentDownloader {
+@@ -354,10 +357,17 @@ export class SegmentDownloader {
+           resolve(buildResult())
+         }
+ 
+-        // Register callbacks once
+-        this.aria2.onComplete((gid) => {
++        // A busy phone reads the answer to addUri and the end of a small
++        // segment at once. The end then arrives before the segment is known.
++        let adding = 0
++        const early = new Map<string, (gid: string) => void>()
++
++        const onComplete = (gid: string) => {
+           const job = this.activeJobs.get(gid)
+-          if (!job) return
++          if (!job) {
++            if (adding > 0) early.set(gid, onComplete)
++            return
++          }
+           this.activeJobs.delete(gid)
+           this.activeGids.delete(gid)
+           this.settlingGids.add(gid)
+@@ -395,11 +405,14 @@ export class SegmentDownloader {
+             resolveWhenDone()
+           })().catch((err: Error) => fail(err))
+           this.trackOperation(operation)
+-        })
++        }
+ 
+-        this.aria2.onError((gid) => {
++        const onError = (gid: string) => {
+           const job = this.activeJobs.get(gid)
+-          if (!job) return
++          if (!job) {
++            if (adding > 0) early.set(gid, onError)
++            return
++          }
+           this.activeJobs.delete(gid)
+           this.activeGids.delete(gid)
+           this.settlingGids.add(gid)
+@@ -416,6 +429,12 @@ export class SegmentDownloader {
            const operation = (async () => {
              await this.purgeResult(gid)
              this.settlingGids.delete(gid)
@@ -87,6 +160,48 @@ index 40a790c..2272255 100644
              running--
  
              if (this.cancelled) return
+@@ -431,7 +450,11 @@ export class SegmentDownloader {
+             }
+           })().catch((err: Error) => fail(err))
+           this.trackOperation(operation)
+-        })
++        }
++
++        // Register callbacks once
++        this.aria2.onComplete(onComplete)
++        this.aria2.onError(onError)
+ 
+         // ── Byte poll ────────────────────────────────────────────────────
+         // Refresh the live-byte cache for every in-flight gid, then report.
+@@ -499,6 +522,7 @@ export class SegmentDownloader {
+           const partHeaders = buildHeaders(job.part, headers)
+           const operation = (async () => {
+             let gid: string
++            adding++
+             try {
+               gid = await this.aria2.addUri([job.part.url], {
+                 ...(taskProxy ? { taskProxy } : {}),
+@@ -512,7 +536,12 @@ export class SegmentDownloader {
+               running--
+               if (!this.cancelled) fail(err as Error)
+               return
++            } finally {
++              adding--
+             }
++            const onEarlyEnd = early.get(gid)
++            early.delete(gid)
++            if (adding === 0) early.clear()
+ 
+             if (this.cancelled) {
+               running--
+@@ -521,6 +550,7 @@ export class SegmentDownloader {
+             }
+             this.activeJobs.set(gid, job)
+             this.activeGids.add(gid)
++            onEarlyEnd?.(gid)
+           })().catch((err: Error) => {
+             // At this point addUri succeeded and cancellation owns the gid.
+             // Keep run() cancelled; cancel() drains this rejected operation and
 diff --git a/src/core/ffmpeg/verified-install.ts b/src/core/ffmpeg/verified-install.ts
 index d185685..92d40b9 100644
 --- a/src/core/ffmpeg/verified-install.ts
@@ -528,7 +643,7 @@ index 3808b9e..06b3aa3 100644
          </p>
          {onOpenSettings && (
 diff --git a/src/renderer/components/desktop-kit/inspector-drawer.tsx b/src/renderer/components/desktop-kit/inspector-drawer.tsx
-index eb97b22..2533864 100644
+index eb97b22..ca7d9eb 100644
 --- a/src/renderer/components/desktop-kit/inspector-drawer.tsx
 +++ b/src/renderer/components/desktop-kit/inspector-drawer.tsx
 @@ -41,6 +41,7 @@ export function InspectorDrawer({
@@ -548,7 +663,16 @@ index eb97b22..2533864 100644
    title: string
    resizeLabel: string
    renderHeader: (resizeHandle: ReactNode) => ReactNode
-@@ -116,6 +119,9 @@ export function InspectorDrawer({
+@@ -96,6 +99,8 @@ export function InspectorDrawer({
+       swipeDirection="down"
+       snapPoints={snapPoints}
+       snapPoint={height}
++      // The drawer goes back to its default when it closes.
++      defaultSnapPoint={height}
+       snapToSequentialPoints
+       onSnapPointChange={(point) => {
+         if (typeof point === 'number') selectHeight(point)
+@@ -116,6 +121,9 @@ export function InspectorDrawer({
          }
          onClose()
        }}
@@ -558,7 +682,18 @@ index eb97b22..2533864 100644
      >
        <DrawerPortal container={container}>
          <DrawerViewport
-@@ -184,7 +190,7 @@ export function InspectorDrawer({
+@@ -174,6 +182,10 @@ export function InspectorDrawer({
+                     event.stopPropagation()
+                 }}
+               >
++                <span
++                  aria-hidden="true"
++                  className="mx-auto mt-1.5 h-1 w-9 shrink-0 rounded-full bg-border md:hidden"
++                />
+                 {renderHeader(
+                   // biome-ignore lint/a11y/useSemanticElements: The header's empty space is a keyboard-adjustable drawer resize control.
+                   <div
+@@ -184,7 +196,7 @@ export function InspectorDrawer({
                      aria-valuemin={snapPoints[0]}
                      aria-valuemax={maximum}
                      aria-valuenow={height}
@@ -567,6 +702,101 @@ index eb97b22..2533864 100644
                      onKeyDown={(event) => {
                        if (
                          !['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(
+diff --git a/src/renderer/components/file-list/file-list.tsx b/src/renderer/components/file-list/file-list.tsx
+index ec79468..bde2594 100644
+--- a/src/renderer/components/file-list/file-list.tsx
++++ b/src/renderer/components/file-list/file-list.tsx
+@@ -2,7 +2,9 @@ import { MiddleEllipsis } from '@renderer/components/desktop-kit/middle-ellipsis
+ import { VirtualList } from '@renderer/components/desktop-kit/virtual-list/virtual-list'
+ import { Checkbox } from '@renderer/components/ui/checkbox'
+ import { useByteFormat } from '@renderer/hooks/use-byte-format'
++import { useIsMobile } from '@renderer/hooks/use-mobile'
+ import { cn } from '@renderer/lib/utils'
++import { getPathDisplayParts } from '@shared/lib/path-display'
+ import { extractExtension } from '@shared/lib/path-ext'
+ import type { BaseFileRow } from '@shared/types/file-row'
+ import { type ReactNode, useMemo } from 'react'
+@@ -42,7 +44,13 @@ export function FileList<T extends BaseFileRow = BaseFileRow>({
+   const { formatBytes } = useByteFormat()
+ 
+   const { t } = useTranslation()
+-  const minWidth = renderRowTrailing ? 'min-w-[384px]' : 'min-w-[320px]'
++  // The name gets two lines on a phone: episodes often differ in the middle.
++  const phone = useIsMobile()
++  const minWidth = phone
++    ? undefined
++    : renderRowTrailing
++      ? 'min-w-[384px]'
++      : 'min-w-[320px]'
+ 
+   const selectedSet = useMemo(() => new Set(selectedIndices), [selectedIndices])
+   const allSelected =
+@@ -81,10 +89,11 @@ export function FileList<T extends BaseFileRow = BaseFileRow>({
+ 
+   return (
+     <VirtualList<T>
++      key={String(phone)}
+       scrollbar={scrollbar}
+       items={files}
+       getId={(f) => String(f.index)}
+-      rowHeight={32}
++      rowHeight={phone ? 44 : 32}
+       className={cn('h-full w-full', className)}
+       renderHeader={() => (
+         <div
+@@ -106,7 +115,7 @@ export function FileList<T extends BaseFileRow = BaseFileRow>({
+             <span className="min-w-0 flex-1 tabular-nums">{summary}</span>
+             {headerSlot}
+           </div>
+-          {showColumnHeaders && (
++          {showColumnHeaders && !phone && (
+             <div className="mt-2 flex items-center gap-2 font-medium">
+               <span className="size-4 shrink-0" aria-hidden="true" />
+               <span className="min-w-0 flex-1 truncate">
+@@ -131,6 +140,34 @@ export function FileList<T extends BaseFileRow = BaseFileRow>({
+         const isSelected = selectedSet.has(file.index)
+         const extension = extractExtension(file.path)
+         const fileType = extension.slice(1) || '—'
++        const size = renderRowSize
++          ? renderRowSize(file)
++          : formatBytes(file.size)
++        if (phone) {
++          const { start, ellipsis, end } = getPathDisplayParts(file.path, 56)
++          return (
++            <div
++              className={cn(
++                'flex h-full items-center gap-2 border-b border-border/50 px-3 text-xs',
++                isSelected && 'bg-accent/30'
++              )}
++            >
++              <Checkbox
++                checked={isSelected}
++                onCheckedChange={() => toggleFile(file.index)}
++                disabled={readOnly}
++                aria-label={file.path}
++              />
++              <span className="line-clamp-2 min-w-0 flex-1 break-all">
++                <bdi title={file.path}>{start + ellipsis + end}</bdi>
++              </span>
++              <span className="flex shrink-0 flex-col items-end tabular-nums text-muted-foreground">
++                <span>{size}</span>
++                {renderRowTrailing?.(file)}
++              </span>
++            </div>
++          )
++        }
+         return (
+           <div
+             className={cn(
+@@ -160,7 +197,7 @@ export function FileList<T extends BaseFileRow = BaseFileRow>({
+               {fileType}
+             </span>
+             <span className="w-18 shrink-0 truncate text-end text-xs tabular-nums text-muted-foreground">
+-              {renderRowSize ? renderRowSize(file) : formatBytes(file.size)}
++              {size}
+             </span>
+             {renderRowTrailing && (
+               <span className="w-14 shrink-0 truncate text-end">
 diff --git a/src/renderer/components/ui/dropdown-menu.tsx b/src/renderer/components/ui/dropdown-menu.tsx
 index 882488e..952ee51 100644
 --- a/src/renderer/components/ui/dropdown-menu.tsx
@@ -601,6 +831,33 @@ index 93d6882..3ae8f11 100644
                    <Button
                      size="sm"
                      variant="outline"
+diff --git a/src/renderer/features/web-directory-picker/web-directory-picker-dialog.tsx b/src/renderer/features/web-directory-picker/web-directory-picker-dialog.tsx
+index cc237b5..734a4f1 100644
+--- a/src/renderer/features/web-directory-picker/web-directory-picker-dialog.tsx
++++ b/src/renderer/features/web-directory-picker/web-directory-picker-dialog.tsx
+@@ -1291,6 +1291,22 @@ const DirectoryEntries = memo(function DirectoryEntries({
+           <span dir="ltr" className="truncate whitespace-pre">
+             {item.name}
+           </span>
++          {item.kind !== 'file' && (
++            // A finger would have to know that a double tap opens the folder.
++            <button
++              type="button"
++              tabIndex={-1}
++              aria-label={t('panel.downloads.action.openFolder')}
++              disabled={locked}
++              className="-me-2 ms-auto hidden h-full w-10 shrink-0 items-center justify-center text-muted-foreground pointer-coarse:flex"
++              onClick={(event) => {
++                event.stopPropagation()
++                controller.openEntry(item.path)
++              }}
++            >
++              <ChevronRightIcon aria-hidden className="size-4 rtl:rotate-180" />
++            </button>
++          )}
+         </div>
+       )}
+     />
 diff --git a/src/renderer/hooks/use-mobile.ts b/src/renderer/hooks/use-mobile.ts
 index 4331d5c..3dbc2f3 100644
 --- a/src/renderer/hooks/use-mobile.ts
@@ -868,6 +1125,111 @@ index 7f8a1ab..b0a04ee 100644
            ))}
        </Card>
      </div>
+diff --git a/src/renderer/routes/downloads/inspector/peers-tab.tsx b/src/renderer/routes/downloads/inspector/peers-tab.tsx
+index 809448b..352fff8 100644
+--- a/src/renderer/routes/downloads/inspector/peers-tab.tsx
++++ b/src/renderer/routes/downloads/inspector/peers-tab.tsx
+@@ -1,6 +1,7 @@
+ import { VirtualList } from '@renderer/components/desktop-kit/virtual-list/virtual-list'
+ import { useByteFormat } from '@renderer/hooks/use-byte-format'
+ import { useGeoIPStatus } from '@renderer/hooks/use-geoip-status'
++import { useIsMobile } from '@renderer/hooks/use-mobile'
+ import { useTaskPeers } from '@renderer/hooks/use-task-peers'
+ import { countryCodeToFlag, countryName } from '@renderer/lib/country-flag'
+ 
+@@ -23,6 +24,7 @@ const PEER_LIVE_STATUSES = new Set<TaskStatus>([
+ ])
+ 
+ const ROW_HEIGHT = 28
++const PHONE_ROW_HEIGHT = 44
+ // Two grid templates: with vs. without the GeoIP columns. The active
+ // one is chosen at render time by PeersTab so disabled GeoIP doesn't
+ // burn 64px of layout for empty cells.
+@@ -114,8 +116,42 @@ export function PeerRow({ peer, locale, showCountry }: PeerRowProps) {
+   )
+ }
+ 
++/** The columns do not fit on a phone. */
++function PhonePeerRow({ peer }: { peer: TaskPeer }) {
++  const { formatSpeed } = useByteFormat()
++  const speed = (value: number) => (value > 0 ? formatSpeed(value) : '—')
++  return (
++    <div className="flex h-11 flex-col justify-center gap-0.5 border-b border-border/40 px-3 text-xs tabular-nums">
++      <div className="flex items-center gap-2">
++        {peer.country && (
++          <span className="leading-none" aria-hidden="true">
++            {countryCodeToFlag(peer.country.code)}
++          </span>
++        )}
++        <span className="flex min-w-0 flex-1">
++          <span dir="ltr" className="truncate">
++            {peer.ip}
++            <span className="text-muted-foreground">:{peer.port}</span>
++          </span>
++        </span>
++        <span className="shrink-0 text-muted-foreground">
++          {Math.round(peer.progress * 100)}%
++        </span>
++      </div>
++      <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
++        <span className="min-w-0 flex-1 truncate">
++          <bdi>{clientLabel(peer)}</bdi>
++        </span>
++        <span className="shrink-0">↓ {speed(peer.downSpeed)}</span>
++        <span className="shrink-0">↑ {speed(peer.upSpeed)}</span>
++      </div>
++    </div>
++  )
++}
++
+ export function PeersTab({ task }: { task: DownloadTask }) {
+   const { formatSpeed } = useByteFormat()
++  const phone = useIsMobile()
+ 
+   const { t, i18n } = useTranslation()
+   const { peers } = useTaskPeers(task.id, PEER_LIVE_STATUSES.has(task.status))
+@@ -160,7 +196,8 @@ export function PeersTab({ task }: { task: DownloadTask }) {
+             'sticky top-0 z-10 grid shrink-0',
+             showCountry ? GRID_COLS_WITH_GEO : GRID_COLS_BASE,
+             'items-center gap-3 border-b border-border bg-background rounded-t-md',
+-            'px-3 py-1.5 text-[11px] uppercase tracking-wide text-muted-foreground'
++            'px-3 py-1.5 text-[11px] uppercase tracking-wide text-muted-foreground',
++            phone && 'hidden'
+           )}
+         >
+           {showCountry && (
+@@ -193,18 +230,23 @@ export function PeersTab({ task }: { task: DownloadTask }) {
+           </p>
+         ) : (
+           <VirtualList<TaskPeer>
++            key={String(phone)}
+             scrollbar="custom"
+             items={sorted}
+             getId={(p) => p.id}
+-            rowHeight={ROW_HEIGHT}
++            rowHeight={phone ? PHONE_ROW_HEIGHT : ROW_HEIGHT}
+             className="max-h-[200px]"
+-            renderRow={({ item }) => (
+-              <PeerRow
+-                peer={item}
+-                locale={i18n.language}
+-                showCountry={showCountry}
+-              />
+-            )}
++            renderRow={({ item }) =>
++              phone ? (
++                <PhonePeerRow peer={item} />
++              ) : (
++                <PeerRow
++                  peer={item}
++                  locale={i18n.language}
++                  showCountry={showCountry}
++                />
++              )
++            }
+           />
+         )}
+       </div>
 diff --git a/src/renderer/routes/downloads/inspector/task-inspector-action-bar.tsx b/src/renderer/routes/downloads/inspector/task-inspector-action-bar.tsx
 index 2b4a74f..874bf39 100644
 --- a/src/renderer/routes/downloads/inspector/task-inspector-action-bar.tsx
@@ -918,6 +1280,28 @@ index 2b4a74f..874bf39 100644
          aria-label={t('common.close')}
          onClick={onClose}
        >
+diff --git a/src/renderer/routes/downloads/inspector/trackers-tab.tsx b/src/renderer/routes/downloads/inspector/trackers-tab.tsx
+index 676210b..1892090 100644
+--- a/src/renderer/routes/downloads/inspector/trackers-tab.tsx
++++ b/src/renderer/routes/downloads/inspector/trackers-tab.tsx
+@@ -502,7 +502,7 @@ function TrackerRow({ row, onDelete, t }: TrackerRowProps) {
+         'border-b border-border/40 last:border-b-0'
+       )}
+     >
+-      <span className="truncate text-foreground" title={row.url}>
++      <span dir="ltr" className="truncate text-foreground" title={row.url}>
+         {row.url}
+       </span>
+       {row.deletable ? (
+@@ -510,7 +510,7 @@ function TrackerRow({ row, onDelete, t }: TrackerRowProps) {
+           size="icon-xs"
+           variant="ghost"
+           aria-label={t('panel.downloads.inspector.trackers.action.delete')}
+-          className="opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100"
++          className="opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100"
+           onClick={() => onDelete(row.url)}
+         >
+           <RemoveIcon className="size-3.5" />
 diff --git a/src/renderer/routes/downloads/list-view-menu.tsx b/src/renderer/routes/downloads/list-view-menu.tsx
 index 3ee2274..ed19976 100644
 --- a/src/renderer/routes/downloads/list-view-menu.tsx
@@ -1259,7 +1643,7 @@ index 126cced..8ed486b 100644
            const active = effectiveSort.column === id
            const speedColumn = id === 'down' || id === 'up'
 diff --git a/src/renderer/routes/downloads/task-inspector-drawer.tsx b/src/renderer/routes/downloads/task-inspector-drawer.tsx
-index 0252619..0f31ba9 100644
+index 0252619..9079f05 100644
 --- a/src/renderer/routes/downloads/task-inspector-drawer.tsx
 +++ b/src/renderer/routes/downloads/task-inspector-drawer.tsx
 @@ -26,6 +26,7 @@ import {
@@ -1278,19 +1662,22 @@ index 0252619..0f31ba9 100644
    const { selected, open } = useTaskInspectorState(selection, tasks)
    const visible = useDownloadsView((state) => state.inspectorVisible)
    const snap = useDownloadsView((s) => s.inspectorSnap)
-@@ -101,6 +103,11 @@ export function TaskInspectorDrawer({
+@@ -101,6 +103,14 @@ export function TaskInspectorDrawer({
      onDismiss?.()
      useDownloadsView.getState().setInspectorVisible(false)
    }, [onDismiss])
 +  const onClosed = () => {
-+    // There a tap only showed the details. The task must not stay selected,
-+    // or the next action would unexpectedly include it.
-+    if (phone && single) selection.getState().clearSelection()
++    if (!phone) return
++    // A finger makes the details small before it closes them.
++    if (snap === 'compact') setSnap('medium')
++    // A tap only showed the details. The task must not stay selected, or the
++    // next action would unexpectedly include it.
++    if (single) selection.getState().clearSelection()
 +  }
    const activeSubtab =
      (subtab === 'pieces' && !showPieces) ||
      ((subtab === 'peers' || subtab === 'trackers') && !isBt)
-@@ -116,6 +123,7 @@ export function TaskInspectorDrawer({
+@@ -116,6 +126,7 @@ export function TaskInspectorDrawer({
        snap={snap}
        onSnapChange={setSnap}
        onClose={onClose}
@@ -1298,6 +1685,76 @@ index 0252619..0f31ba9 100644
        title={t('panel.downloads.view.inspector')}
        resizeLabel={t('panel.downloads.view.resizeInspector')}
        renderHeader={(resizeHandle) => (
+@@ -146,7 +157,10 @@ export function TaskInspectorDrawer({
+                       >
+                         {single.type.toUpperCase()}
+                       </Badge>
+-                      <span className="min-w-0 truncate text-sm font-medium">
++                      <span
++                        dir="auto"
++                        className="min-w-0 truncate text-sm font-medium"
++                      >
+                         {single.name}
+                       </span>
+                     </div>
+@@ -182,10 +196,10 @@ export function TaskInspectorDrawer({
+                   value={activeSubtab}
+                   onValueChange={(v) => setSubtab(v as InspectorTab)}
+                 >
+-                  <TabsList className="mb-1 bg-tab-background">
++                  <TabsList className="mb-1 bg-tab-background max-md:w-full">
+                     <TabsTrigger
+                       value="overview"
+-                      className="text-xs px-5"
++                      className="text-xs px-5 max-md:px-0"
+                       aria-label={t('panel.downloads.inspector.tab.overview')}
+                       title={t('panel.downloads.inspector.tab.overview')}
+                     >
+@@ -193,7 +207,7 @@ export function TaskInspectorDrawer({
+                     </TabsTrigger>
+                     <TabsTrigger
+                       value="files"
+-                      className="text-xs px-5"
++                      className="text-xs px-5 max-md:px-0"
+                       aria-label={t('panel.downloads.inspector.tab.files')}
+                       title={t('panel.downloads.inspector.tab.files')}
+                     >
+@@ -202,7 +216,7 @@ export function TaskInspectorDrawer({
+                     {showPieces && (
+                       <TabsTrigger
+                         value="pieces"
+-                        className="text-xs px-5"
++                        className="text-xs px-5 max-md:px-0"
+                         aria-label={t('panel.downloads.inspector.tab.pieces')}
+                         title={t('panel.downloads.inspector.tab.pieces')}
+                       >
+@@ -212,7 +226,7 @@ export function TaskInspectorDrawer({
+                     {isBt && (
+                       <TabsTrigger
+                         value="peers"
+-                        className="text-xs px-5"
++                        className="text-xs px-5 max-md:px-0"
+                         aria-label={t('panel.downloads.inspector.tab.peers')}
+                         title={t('panel.downloads.inspector.tab.peers')}
+                       >
+@@ -222,7 +236,7 @@ export function TaskInspectorDrawer({
+                     {isBt && (
+                       <TabsTrigger
+                         value="trackers"
+-                        className="text-xs px-5"
++                        className="text-xs px-5 max-md:px-0"
+                         aria-label={t('panel.downloads.inspector.tab.trackers')}
+                         title={t('panel.downloads.inspector.tab.trackers')}
+                       >
+@@ -231,7 +245,7 @@ export function TaskInspectorDrawer({
+                     )}
+                     <TabsTrigger
+                       value="activity"
+-                      className="text-xs px-5"
++                      className="text-xs px-5 max-md:px-0"
+                       aria-label={t('panel.downloads.inspector.tab.activity')}
+                       title={t('panel.downloads.inspector.tab.activity')}
+                     >
 diff --git a/src/renderer/routes/downloads/task-list-panel.tsx b/src/renderer/routes/downloads/task-list-panel.tsx
 index 20a65f7..6435163 100644
 --- a/src/renderer/routes/downloads/task-list-panel.tsx
