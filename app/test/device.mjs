@@ -11,7 +11,8 @@ import path from 'node:path'
 const [apk, shots] = process.argv.slice(2)
 const APP = 'app.motrix.android'
 const FOLDER = '/sdcard/Download/Motrix'
-const adb = (...args) => execFileSync('adb', args, { encoding: 'utf8', maxBuffer: 1 << 28, timeout: 90_000 })
+// Android 16 can take more than 90 seconds to install the app when it has just started.
+const adb = (...args) => execFileSync('adb', args, { encoding: 'utf8', maxBuffer: 1 << 28, timeout: args[0] === 'install' ? 300_000 : 90_000 })
 const shell = (command) => adb('shell', command).trim()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const until = async (what, fn, ms = 60_000) => {
