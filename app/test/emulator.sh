@@ -10,7 +10,6 @@ export ANDROID_AVD_HOME=$work
 image="system-images;android-$api;google_apis;x86_64"
 sdkmanager --install platform-tools emulator "$image" < <(yes 2> /dev/null) > /dev/null
 avdmanager create avd --name motrix --package "$image" --device pixel_6 <<< no > /dev/null
-emulator -version | sed -n 1p
 emulator -avd motrix -no-window -no-audio -no-boot-anim -no-snapshot -gpu software -memory 4096 > "$work/log" 2>&1 &
 emulator=$!
 trap 'kill $emulator 2> /dev/null || tail -40 "$work/log"; wait $emulator || true; rm -rf "$work"' EXIT
@@ -25,6 +24,7 @@ booted() {
   return 1
 }
 booted
+grep -m1 version "$work/log" || true
 
 # The x86_64 programs still make system calls that phones never had and that
 # Android refuses to apps. Starts Android again without that filter, but with
