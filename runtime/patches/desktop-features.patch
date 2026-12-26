@@ -1,13 +1,103 @@
+diff --git a/src/core/download/android-network.ts b/src/core/download/android-network.ts
+new file mode 100644
+index 0000000..5dec4b9
+--- /dev/null
++++ b/src/core/download/android-network.ts
+@@ -0,0 +1,49 @@
++import { readFileSync } from 'node:fs'
++import type { SystemProxyResult } from '@shared/types/system-proxy'
++
++/** What the Android app writes down about the active network. */
++export interface AndroidNetwork {
++  /** Missing while the phone has no network. */
++  interfaces?: object
++  /** `no` when Android reached the internet through this network before. */
++  internet?: 'yes' | 'no'
++  /** Mobile data, although the user only wants downloads over Wi-Fi. */
++  hold?: boolean
++  /** Missing on mobile data, where there is no router to ask. */
++  route?: { gateway: string; address: string }
++  proxy?: SystemProxyResult
++}
++
++export const ANDROID_NETWORK_FILE = process.env.MOTRIX_ANDROID_NETWORK_FILE
++
++export function readAndroidNetwork(): AndroidNetwork {
++  try {
++    return JSON.parse(readFileSync(ANDROID_NETWORK_FILE ?? '', 'utf8'))
++  } catch {
++    // Nothing is known, so do not keep anyone waiting.
++    return { interfaces: {} }
++  }
++}
++
++/** Whether downloads may run now. */
++export const isAndroidOnline = ({ interfaces, hold }: AndroidNetwork) =>
++  Boolean(interfaces && !hold)
++
++/**
++ * Without a network every connection of a phone fails at once. Gives the
++ * phone a moment to notice that, and then waits for the next network. Returns
++ * whether there was none.
++ */
++export async function awaitAndroidNetwork(
++  pause: number,
++  isWanted: () => boolean
++): Promise<boolean> {
++  if (!ANDROID_NETWORK_FILE) return false
++  const end = Date.now() + pause
++  for (let wasOffline = false; ; ) {
++    const online = isAndroidOnline(readAndroidNetwork())
++    if (!online) wasOffline = true
++    if (!isWanted() || (online && Date.now() >= end)) return wasOffline
++    await new Promise((resolve) => setTimeout(resolve, 500))
++  }
++}
+diff --git a/src/core/download/segment-downloader.ts b/src/core/download/segment-downloader.ts
+index 40a790c..2272255 100644
+--- a/src/core/download/segment-downloader.ts
++++ b/src/core/download/segment-downloader.ts
+@@ -6,6 +6,7 @@ import type {
+ } from '@core/media/segment-plan'
+ import { assertValidHttpHeader } from '@shared/lib/http-header-validation'
+ import { segmentFraction } from '@shared/utils/media-progress'
++import { awaitAndroidNetwork } from './android-network'
+ 
+ // ---------------------------------------------------------------------------
+ // Public interface — narrow aria2 client (injected by T15 adapter)
+@@ -116,6 +117,8 @@ const MAX_TRIES = 5
+ const RETRY_WAIT = 3
+ /** How many times we re-submit a failed segment ourselves (on top of aria2's MAX_TRIES). */
+ const MAX_SELF_RETRIES = 3
++/** Pauses before them on a phone, whose network comes and goes. */
++const ANDROID_PAUSES = [2_000, 10_000, 30_000]
+ const PAD = 6 // e.g. "000042.seg"
+ /** Byte-progress poll cadence — one tellStatus RPC per active gid per tick. */
+ const DEFAULT_POLL_INTERVAL_MS = 700
+@@ -416,6 +419,12 @@ export class SegmentDownloader {
+           const operation = (async () => {
+             await this.purgeResult(gid)
+             this.settlingGids.delete(gid)
++            const pause = ANDROID_PAUSES[MAX_SELF_RETRIES - job.retriesLeft]
++            if (
++              pause &&
++              (await awaitAndroidNetwork(pause, () => !this.cancelled))
++            )
++              job.retriesLeft = MAX_SELF_RETRIES
+             running--
+ 
+             if (this.cancelled) return
 diff --git a/src/core/ffmpeg/verified-install.ts b/src/core/ffmpeg/verified-install.ts
-index d185685..5ae8433 100644
+index d185685..92d40b9 100644
 --- a/src/core/ffmpeg/verified-install.ts
 +++ b/src/core/ffmpeg/verified-install.ts
-@@ -656,6 +656,25 @@ async function extractVerifiedTar(
+@@ -656,6 +656,26 @@ async function extractVerifiedTar(
    }
  }
  
-+/** GitHub's API answers 60 requests an hour for each address, and phones share
-+ * theirs. The website names the latest release too; the signature still decides. */
++/** GitHub's API answers 60 requests an hour for each address, phones share theirs,
++ * and some networks do not reach it. The website names the latest release too;
++ * the signature still decides. */
 +async function latestTagFromWebsite(
 +  fetcher: typeof fetch,
 +  signal: AbortSignal
@@ -28,7 +118,7 @@ index d185685..5ae8433 100644
  /** Both new installs and legacy discovery require an immutable, signed release. */
  async function fetchVerifiedFfmpegRelease(
    arch: 'x64' | 'arm64',
-@@ -665,6 +684,7 @@ async function fetchVerifiedFfmpegRelease(
+@@ -665,6 +685,7 @@ async function fetchVerifiedFfmpegRelease(
    onMetadata?: (version: string, phase: 'metadata' | 'verifying') => void,
    release?: z.infer<typeof releaseApiSchema>
  ) {
@@ -36,7 +126,7 @@ index d185685..5ae8433 100644
    const latestRaw =
      release ??
      JSON.parse(
-@@ -674,7 +694,7 @@ async function fetchVerifiedFfmpegRelease(
+@@ -674,7 +695,7 @@ async function fetchVerifiedFfmpegRelease(
            1024 * 1024,
            fetcher,
            signal
@@ -45,13 +135,13 @@ index d185685..5ae8433 100644
            if (
              error instanceof FfmpegDownloadUnavailableError &&
              error.status === 404 &&
-@@ -686,15 +706,22 @@ async function fetchVerifiedFfmpegRelease(
+@@ -686,15 +707,22 @@ async function fetchVerifiedFfmpegRelease(
                'No formal FFmpeg release'
              )
            }
 +          if (
 +            error instanceof FfmpegDownloadUnavailableError &&
-+            (error.status === 403 || error.status === 429)
++            !signal.aborted
 +          )
 +            websiteTag = await latestTagFromWebsite(fetcher, signal)
 +          if (websiteTag) return Buffer.from('null')
@@ -71,7 +161,7 @@ index d185685..5ae8433 100644
    ) {
      throw new AppError(
        ErrorCode.FfmpegReleaseUnavailable,
-@@ -703,7 +730,7 @@ async function fetchVerifiedFfmpegRelease(
+@@ -703,7 +731,7 @@ async function fetchVerifiedFfmpegRelease(
    }
    const latest = parsed.data
    const version = ffmpegReleaseVersionSchema.parse(
@@ -80,7 +170,7 @@ index d185685..5ae8433 100644
    )
    const tag = `v${version}`
    const base = releaseBase(version)
-@@ -722,6 +749,7 @@ async function fetchVerifiedFfmpegRelease(
+@@ -722,6 +750,7 @@ async function fetchVerifiedFfmpegRelease(
    )
    onMetadata?.(version, 'verifying')
    const verified = verifyFfmpegRelease(raw, sig, arch, tag, platform)
@@ -88,7 +178,7 @@ index d185685..5ae8433 100644
    const assetNames = new Set(latest.assets.map((asset) => asset.name))
    if (
      assetNames.size !== latest.assets.length ||
-@@ -990,7 +1018,7 @@ export async function installVerifiedFfmpeg(options: {
+@@ -990,7 +1019,7 @@ export async function installVerifiedFfmpeg(options: {
    }
    const signal = AbortSignal.any([
      cancellation.signal,
@@ -170,18 +260,21 @@ index b21f0c6..9641e87 100644
 +  })
  })
 diff --git a/src/core/media/media-tool-fetch.ts b/src/core/media/media-tool-fetch.ts
-index ae270c9..3bb846e 100644
+index ae270c9..3e8d6da 100644
 --- a/src/core/media/media-tool-fetch.ts
 +++ b/src/core/media/media-tool-fetch.ts
-@@ -1,8 +1,89 @@
+@@ -1,8 +1,97 @@
 +import { ReadableStream as NodeStream } from 'node:stream/web'
 +import { setTimeout as pause } from 'node:timers/promises'
++import { getLogger } from '@core/logger'
  import { decideAria2ProxyRoute } from '@core/proxy/aria2-proxy-routing'
  import { ProxyDispatchers } from '@core/proxy/proxy-dispatchers'
  import { proxyToUrl } from '@core/proxy/serializers'
  import type { ProxySettings } from '@shared/types/settings'
 -import { fetch as undiciFetch } from 'undici'
 +import { type Dispatcher, fetch as undiciFetch } from 'undici'
++
++const log = getLogger('media-tools')
 +
 +/** A phone loses its connection for a moment, or moves to another network. */
 +const PAUSES = [1_000, 3_000, 10_000, 20_000, 30_000]
@@ -211,6 +304,9 @@ index ae270c9..3bb846e 100644
 +      dispatcher,
 +      headers: received > 0 ? { range: `bytes=${received}-` } : {},
 +    })
++    if (response.status >= 400) {
++      log.warn({ host: target.host, status: response.status }, 'refused')
++    }
 +    const range = response.headers.get('content-range')
 +    if (
 +      response.status >= 500 ||
@@ -224,6 +320,8 @@ index ae270c9..3bb846e 100644
 +  const persist = async (failure?: unknown): ReturnType<typeof get> => {
 +    for (let error = failure; ; ) {
 +      if (error) {
++        const reason = String((error as Error).cause ?? error)
++        log.warn({ host: target.host, received, failures, reason }, 'broke off')
 +        // Without any answer, the person should soon hear that it does not work.
 +        const pauses = received > 0 ? PAUSES : PAUSES.slice(0, 2)
 +        if (signal?.aborted || failures >= pauses.length) throw error
@@ -264,7 +362,7 @@ index ae270c9..3bb846e 100644
  
  /** All hops of one install share the saved application-update proxy and its credentials. */
  export async function withMediaToolFetch<T>(
-@@ -43,18 +124,8 @@ export async function withMediaToolFetch<T>(
+@@ -43,18 +132,8 @@ export async function withMediaToolFetch<T>(
          route === 'proxy' && endpoint
            ? dispatchers.forProxy(endpoint, target)
            : dispatchers.direct
@@ -334,6 +432,23 @@ index 0b1e204..842c230 100644
    catalog(): OperationDescriptor[] {
      return this.deps.registry.list().flatMap((item) => {
        const plugin = this.deps.registry.get(item.id)
+diff --git a/src/core/task/actions/re-add-task.ts b/src/core/task/actions/re-add-task.ts
+index 6b6af8b..dc4154f 100644
+--- a/src/core/task/actions/re-add-task.ts
++++ b/src/core/task/actions/re-add-task.ts
+@@ -742,4 +742,12 @@ async function reAddTaskUnderMutation(
+     )
+     throw error
+   }
++  // The engine saves failed downloads too, and would bring the old one back as
++  // a second task after its next start.
++  await deps.adapter.removeDownloadResult(task.engineTaskId).catch((error) => {
++    deps.log.warn(
++      { error: String(error), taskId, engineTaskId: task.engineTaskId },
++      'reAddTask: failed to remove the replaced engine result'
++    )
++  })
+ }
 diff --git a/src/core/torrent/magnet-follow-reconciler.ts b/src/core/torrent/magnet-follow-reconciler.ts
 index f590c54..8b56ec0 100644
 --- a/src/core/torrent/magnet-follow-reconciler.ts
@@ -358,10 +473,18 @@ index f590c54..8b56ec0 100644
      if (!nextGid) continue
      if (deps.taskManager.isEngineTaskIdRetired(raw.gid)) {
 diff --git a/src/renderer/app-root.tsx b/src/renderer/app-root.tsx
-index b358461..831db49 100644
+index b358461..2d36a51 100644
 --- a/src/renderer/app-root.tsx
 +++ b/src/renderer/app-root.tsx
-@@ -92,7 +92,9 @@ function Root({
+@@ -5,6 +5,7 @@ import { OperatorUnlockGate } from '@renderer/components/operator-unlock-gate'
+ import { ReducedMotionSync } from '@renderer/components/reduced-motion-sync'
+ import { ThemeSync } from '@renderer/components/theme-sync'
+ import { WindowControlsOverlayProvider } from '@renderer/components/window-chrome/window-controls-overlay-provider'
++import { followAndroidWaiting } from '@renderer/lib/android-waiting'
+ import {
+   bootstrapRendererLocale,
+   type RendererWindowId,
+@@ -92,7 +93,10 @@ function Root({
  }
  
  export async function startRenderer(rootContainer: HTMLElement): Promise<void> {
@@ -369,6 +492,7 @@ index b358461..831db49 100644
 +  // The Android app signs in before it loads the page.
 +  if (transport.platform !== 'web' || 'MotrixAndroid' in window)
 +    await bootstrapRendererLocale(windowId)
++  followAndroidWaiting()
    const root = createRoot(rootContainer)
  
    if (windowId === 'add-task') {
@@ -439,6 +563,41 @@ index a2810be..efe73e5 100644
        if (n.severity !== 'error' && !isCompatibilityWarning && !isTaskComplete)
          return
  
+diff --git a/src/renderer/lib/android-waiting.ts b/src/renderer/lib/android-waiting.ts
+new file mode 100644
+index 0000000..9ccec45
+--- /dev/null
++++ b/src/renderer/lib/android-waiting.ts
+@@ -0,0 +1,29 @@
++import { transport } from '@renderer/lib/transport'
++import { Events } from '@shared/protocol/events'
++import { Queries } from '@shared/protocol/queries'
++import type { AndroidStats } from '@shared/types/stats'
++import { create } from 'zustand'
++
++type AndroidWaiting = Pick<AndroidStats, 'offlineTasks' | 'waitsFor'>
++
++const useStore = create<AndroidWaiting>(() => ({
++  offlineTasks: [],
++  waitsFor: 'internet',
++}))
++
++/** What a download waits for on a phone that is offline, before it goes on by itself. */
++export const useAndroidWaiting = (taskId: string | undefined) =>
++  useStore(({ offlineTasks, waitsFor }) =>
++    taskId && offlineTasks.includes(taskId) ? waitsFor : undefined
++  )
++
++export function followAndroidWaiting() {
++  const receive = (stats: unknown) => {
++    const { offlineTasks = [], waitsFor = 'internet' } =
++      stats as Partial<AndroidWaiting>
++    useStore.setState({ offlineTasks, waitsFor })
++  }
++  transport.on(Events.StatsUpdated, receive)
++  // Fails before the user signed in. Then the next event tells.
++  transport.invoke(Queries.GetStats).then(receive, () => {})
++}
 diff --git a/src/renderer/routes/dashboard/dashboard-page.tsx b/src/renderer/routes/dashboard/dashboard-page.tsx
 index b5317eb..732f9b9 100644
 --- a/src/renderer/routes/dashboard/dashboard-page.tsx
@@ -510,6 +669,57 @@ index 23edcb9..96b3320 100644
  }
  
  function ElectronNatBadge() {
+diff --git a/src/renderer/routes/downloads/status-pill.tsx b/src/renderer/routes/downloads/status-pill.tsx
+index 065e236..50d4ec2 100644
+--- a/src/renderer/routes/downloads/status-pill.tsx
++++ b/src/renderer/routes/downloads/status-pill.tsx
+@@ -1,4 +1,5 @@
+ import { toast } from '@renderer/components/ui/toast'
++import { useAndroidWaiting } from '@renderer/lib/android-waiting'
+ import { openTaskSelection } from '@renderer/lib/open-task-selection'
+ import {
+   taskOutputPath,
+@@ -30,6 +31,11 @@ const LABEL_KEY: Record<TaskStatus, string> = {
+   [TaskStatus.Removed]: 'panel.downloads.status.error',
+ }
+ 
++const WAITING_KEY = {
++  internet: 'android.waitingForInternet',
++  wifi: 'android.waitingForWifi',
++}
++
+ export function StatusPill({
+   status,
+   actionable = false,
+@@ -53,18 +59,23 @@ export function StatusPill({
+       : false
+   )
+   const isOutputMissing = outputMissing ?? storeMissing
++  const waitsFor = useAndroidWaiting(task?.id)
+   const tone = getStatusTone(
+     isOutputMissing
+       ? TaskStatus.Paused
+-      : task && isMediaProcessing(task)
+-        ? TaskStatus.Finalizing
+-        : status
++      : waitsFor
++        ? TaskStatus.Queued
++        : task && isMediaProcessing(task)
++          ? TaskStatus.Finalizing
++          : status
+   )
+   const phase = task && mediaSelectionPhase(task)
+   const label = isOutputMissing
+     ? 'panel.downloads.status.outputMissing'
+-    : (task && (mediaSelectionLabel(task) || getMediaPhaseLabel(task))) ||
+-      LABEL_KEY[status]
++    : waitsFor
++      ? WAITING_KEY[waitsFor]
++      : (task && (mediaSelectionLabel(task) || getMediaPhaseLabel(task))) ||
++        LABEL_KEY[status]
+   const clickable =
+     !isOutputMissing &&
+     actionable &&
 diff --git a/src/renderer/routes/plugins/plugin-detail-page.tsx b/src/renderer/routes/plugins/plugin-detail-page.tsx
 index a5de731..baeb24b 100644
 --- a/src/renderer/routes/plugins/plugin-detail-page.tsx
@@ -841,10 +1051,10 @@ index 949d2d9..64d2686 100644
      : rejected('authority-mismatch')
  }
 diff --git a/src/server/index.ts b/src/server/index.ts
-index 82e6f52..86c5d4d 100644
+index 82e6f52..9704279 100644
 --- a/src/server/index.ts
 +++ b/src/server/index.ts
-@@ -126,6 +126,16 @@ import type { AppSettings } from '@shared/types/settings'
+@@ -126,6 +126,17 @@ import type { AppSettings } from '@shared/types/settings'
  import { type DownloadTask, TaskKind } from '@shared/types/task'
  import pino from 'pino'
  import packageJson from '../../package.json' with { type: 'json' }
@@ -855,13 +1065,14 @@ index 82e6f52..86c5d4d 100644
 +  createAndroidCompletion,
 +  createAndroidNat,
 +  createAndroidStats,
++  createAndroidWaiting,
 +  createAndroidYtdlp,
 +  forwardAndroidNotifications,
 +} from './android-features'
  import { ServerUpdateService } from './app-update-service'
  import {
    bootstrapBridgeForServer,
-@@ -617,6 +627,7 @@ async function main() {
+@@ -617,6 +628,7 @@ async function main() {
      security: pluginSecurity,
      pluginsDir,
      builtinDir,
@@ -869,27 +1080,29 @@ index 82e6f52..86c5d4d 100644
      stateStore: pluginStateStore,
      hostVersion: appVersion,
      hostLanguage,
-@@ -1086,6 +1097,10 @@ async function main() {
+@@ -1086,6 +1098,12 @@ async function main() {
      recordSamples: (tasks) => taskInspectorActivityRuntime.recordSamples(tasks),
    })
  
-+  const publishStats = createAndroidStats(eventBus, {
++  const androidStats = createAndroidStats(eventBus, {
 +    getTasks: () => taskManager.getAll(),
 +    getOperations: () => pluginRuntime.operations.activeCount(),
++    getStats: () => statsAggregator.getStats(),
++    getWaiting: () => androidWaiting.getState(),
 +  })
    const pollingScheduler = new PollingScheduler(
      rpcClient,
      eventBus,
-@@ -1095,7 +1110,7 @@ async function main() {
+@@ -1095,7 +1113,7 @@ async function main() {
        // A stopped scheduler may still finish an RPC that was already in
        // flight. Ignore that late sample once shutdown owns the final flush.
        if (acceptingTransferStats) transferStats.record(stats)
 -      eventBus.emit(Events.StatsUpdated, stats)
-+      publishStats(stats)
++      androidStats.publish(stats)
      },
      handlePolledTasks
    )
-@@ -1286,7 +1301,43 @@ async function main() {
+@@ -1286,7 +1304,51 @@ async function main() {
      segmentAria2: mediaRuntime.segmentAria2,
      tmpRoot: mediaRuntime.tmpRoot,
    })
@@ -916,7 +1129,15 @@ index 82e6f52..86c5d4d 100644
 +    userDataDir: platform.userDataDir,
 +  })
 +  runShellAsyncWork('builtin updater orphan cleanup', androidBuiltins.start)
-+  forwardAndroidNotifications(eventBus, settingsManager)
++  const androidWaiting = createAndroidWaiting({
++    eventBus,
++    getTasks: () => taskManager.getAll(),
++    run: async (command, payload) => commandHandlers[command]?.(payload),
++    userDataDir: platform.userDataDir,
++    onError: (err) => log.warn({ err }, 'waiting for the network failed'),
++  })
++  occurrenceDispatcher.register('android-waiting', androidWaiting.consume)
++  forwardAndroidNotifications(eventBus, settingsManager, androidWaiting)
 +  const androidCompletion = createAndroidCompletion({
 +    eventBus,
 +    getTasks: () => taskManager.getAll(),
@@ -933,18 +1154,19 @@ index 82e6f52..86c5d4d 100644
      getMediaSettings: () => ({
        ...settingsManager.getMedia(),
        ytdlpBinaryPath: '',
-@@ -1474,7 +1525,10 @@ async function main() {
+@@ -1474,7 +1536,11 @@ async function main() {
      log: getLogger('magnet-selection-timeout'),
    })
    shutdownActions.drainMagnet = async () => {
 +    androidYtdlp.stop()
 +    androidCompletion.stop()
++    androidWaiting.stop()
      await Promise.all([
 +      androidNat.stop(),
        selections.stopAndDrain(),
        pageTransfers.coordinator.stopAndDrain(),
        selectionTimeout.stopAndDrain(),
-@@ -1569,8 +1623,22 @@ async function main() {
+@@ -1569,8 +1635,24 @@ async function main() {
          : undefined,
      remoteExtensionConfig,
      torrentBodyLimitBytes,
@@ -956,10 +1178,12 @@ index 82e6f52..86c5d4d 100644
 +      ...androidYtdlp.commandHandlers,
 +      ...androidBuiltins.commandHandlers,
 +      ...androidCompletion.commandHandlers,
++      ...androidWaiting.commandHandlers,
 +      ...nasSettings?.commandHandlers,
 +    },
 +    queryHandlers: {
 +      ...queryHandlers,
++      ...androidStats.queryHandlers,
 +      ...androidNat.queryHandlers,
 +      ...androidYtdlp.queryHandlers,
 +      ...androidCompletion.queryHandlers,
@@ -969,7 +1193,7 @@ index 82e6f52..86c5d4d 100644
      bridgeCommandHandlers: bridgeManager.bridgeCommandHandlers,
      bridgeQueryHandlers: bridgeManager.bridgeQueryHandlers,
      eventBus,
-@@ -1599,7 +1667,11 @@ async function main() {
+@@ -1599,7 +1681,11 @@ async function main() {
    shutdownActions.closeIngress = async () => {
      await nasClientGateway?.close()
      pluginUploadStore.dispose()
@@ -981,7 +1205,7 @@ index 82e6f52..86c5d4d 100644
    }
    if (!shellAsyncWork.isAccepting()) {
      pluginUploadStore.dispose()
-@@ -1744,6 +1816,7 @@ async function main() {
+@@ -1744,6 +1830,7 @@ async function main() {
      if (settingsManager.getApp().checkForUpdatesOnLaunch) {
        runShellAsyncWork('automatic update check', () => updateService.check())
      }
@@ -989,11 +1213,12 @@ index 82e6f52..86c5d4d 100644
      runShellAsyncWork('tracker manager init', async () => {
        try {
          await trackerManager.init()
-@@ -2342,6 +2415,7 @@ async function main() {
+@@ -2342,6 +2429,8 @@ async function main() {
        startupExitCode = 1
      }
    )
 +  androidCompletion.start()
++  androidWaiting.start()
  }
  
  main().catch(async (err) => {
@@ -1010,31 +1235,55 @@ index b6e733a..0fd264b 100644
        pluginInstallService.stage(payload, pluginHost),
    })
 diff --git a/src/shared/protocol/events.ts b/src/shared/protocol/events.ts
-index 21553b4..b9cc7dd 100644
+index 21553b4..41b55c2 100644
 --- a/src/shared/protocol/events.ts
 +++ b/src/shared/protocol/events.ts
-@@ -122,6 +122,8 @@ export const Events = {
+@@ -122,6 +122,10 @@ export const Events = {
    // Notifications
    // Payload: AppNotification.
    NotificationAdded: 'event:notificationAdded',
 +  // Payload: AppNotification & { show: boolean }, for the Android app only.
 +  AndroidNotification: 'event:androidNotification',
++  // No payload. A download lost its connection, although the phone is online.
++  AndroidConnectionLost: 'event:androidConnectionLost',
    // No payload; consumers refetch the unread badge count and panel list.
    NotificationsChanged: 'event:notificationsChanged',
    // Payload: EngineFailurePayload (Task 13). NOT included in
 diff --git a/src/shared/protocol/forwardable-events.ts b/src/shared/protocol/forwardable-events.ts
-index d8123cd..2853521 100644
+index d8123cd..a8ea2d3 100644
 --- a/src/shared/protocol/forwardable-events.ts
 +++ b/src/shared/protocol/forwardable-events.ts
-@@ -61,6 +61,8 @@ export const ForwardableEvents = [
+@@ -61,6 +61,9 @@ export const ForwardableEvents = [
    Events.PluginActivationCapExceeded,
    Events.SpeedLimitChanged,
    Events.NotificationAdded,
 +  Events.AndroidNotification,
++  Events.AndroidConnectionLost,
 +  Events.CompletionShutdownChanged,
    Events.NotificationsChanged,
    // Bridge pairing and session events keep the web renderer's approval UI and
    // profile connection status synchronized, same as Electron IPC.
+diff --git a/src/shared/types/stats.ts b/src/shared/types/stats.ts
+index 929f51b..9bf3e7f 100644
+--- a/src/shared/types/stats.ts
++++ b/src/shared/types/stats.ts
+@@ -6,6 +6,16 @@ export interface GlobalStats {
+   stoppedTasks: number
+ }
+ 
++/** What Motrix on Android adds to them. */
++export interface AndroidStats {
++  /** Everything that the phone has to stay awake for. */
++  busyTasks: number
++  queuedTasks: number
++  /** Downloads that go on by themselves as soon as the phone is online. */
++  offlineTasks: string[]
++  waitsFor: 'internet' | 'wifi'
++}
++
+ export interface SpeedPoint {
+   /** Unix milliseconds. */
+   t: number
 diff --git a/vite.server.config.ts b/vite.server.config.ts
 index 42aa400..bbfb2b5 100644
 --- a/vite.server.config.ts

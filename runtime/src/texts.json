@@ -17,6 +17,8 @@
     "panel.downloads.completionShutdown.failed": "Motrix could not close itself.",
     "panel.downloads.completionShutdown.preparing": "Preparing to close…",
     "panel.downloads.completionShutdown.requested": "Closing…",
+    "android.waitingForInternet": "Waiting for internet",
+    "android.waitingForWifi": "Waiting for Wi-Fi",
     "directoryPicker.title": "Select a folder",
     "directoryPicker.description": "Folders on this phone.",
     "directoryPicker.createHelp": "New folders stay if you cancel.",
@@ -24,7 +26,8 @@
     "directoryPicker.file.chooseOnServer": "Choose a file on this phone.",
     "directoryPicker.errors.unavailable": "This did not work. Try again.",
     "operatorToken.managed": "You can see this password in the Motrix app on the phone: Settings, then Phone.",
-    "operatorUnlock.help": "The password is in the Motrix app on the phone: Settings, then Phone."
+    "operatorUnlock.help": "The password is in the Motrix app on the phone: Settings, then Phone.",
+    "task.error.hint.networkError": "Continues by itself if the phone was offline. Otherwise check the link or the proxy, then retry"
   },
   "fa": {
     "settings.cards.appearance.desc": "پوسته، زبان، رنگ‌ها",
@@ -51,6 +54,8 @@
     "panel.downloads.completionShutdown.failed": "Motrix نتوانست خود را ببندد.",
     "panel.downloads.completionShutdown.preparing": "در حال آماده شدن برای بستن…",
     "panel.downloads.completionShutdown.requested": "در حال بستن…",
+    "android.waitingForInternet": "منتظر اینترنت",
+    "android.waitingForWifi": "منتظر وای‌فای",
     "panel.downloads.action.redownload": "دانلود دوباره",
     "panel.downloads.action.redownloadWithDialog": "دانلود دوباره با گزینه‌ها…",
     "panel.downloads.action.redownloadTooltipBatch": "دانلود دوبارهٔ {{n}} مورد از {{total}} مورد انتخاب‌شده",
@@ -58,6 +63,7 @@
     "panel.downloads.action.redownloadOverwriteDescription": "«{{name}}» در پوشهٔ دانلود وجود دارد. با دانلود دوباره، فایل بازنویسی می‌شود یا نام دیگری می‌گیرد. ادامه می‌دهید؟",
     "panel.downloads.action.redownloadCredentialsExpired": "گزینه‌های درخواست قبلی منقضی شده‌اند. آن‌ها را بررسی و دوباره ارسال کنید.",
     "panel.downloads.action.redownloadStarted": "دانلود دوباره شروع شد",
+    "task.error.hint.networkError": "اگر اینترنت گوشی قطع بوده، خودش ادامه می‌یابد؛ وگرنه پیوند یا پروکسی را بررسی و دوباره تلاش کنید",
     "task.storage.move": "انتقال فایل‌ها…",
     "task.storage.locate": "پیدا کردن فایل‌های موجود…",
     "task.storage.recheck": "بررسی فایل‌ها…",

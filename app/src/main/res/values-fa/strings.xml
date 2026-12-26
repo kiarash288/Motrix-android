@@ -9,6 +9,12 @@
     <string name="status_idle">دانلود فعالی نیست</string>
     <string name="status_speed">دریافت %1$s/s، ارسال %2$s/s</string>
     <string name="status_tasks">%1$d فعال، %2$d در صف</string>
+    <string name="status_offline">منتظر اینترنت</string>
+    <string name="status_no_wifi">منتظر وای‌فای</string>
+    <plurals name="status_goes_on">
+        <item quantity="one">%1$d دانلود بعد از وصل شدن، خودش ادامه پیدا می‌کند</item>
+        <item quantity="other">%1$d دانلود بعد از وصل شدن، خودش ادامه پیدا می‌کند</item>
+    </plurals>
     <string name="pause_all">توقف همه</string>
     <string name="resume_all">ادامهٔ همه</string>
     <string name="quit">خروج</string>
@@ -28,7 +34,7 @@
     <string name="file_not_saved">فایل ذخیره نشد.</string>
     <string name="copied">کپی شد</string>
     <string name="phone_settings">تنظیمات گوشی</string>
-    <string name="phone_settings_summary">پس‌زمینه، شروع خودکار، دسترسی از دستگاه‌های دیگر</string>
+    <string name="phone_settings_summary">پس‌زمینه، شروع خودکار، فقط وای‌فای، دسترسی از دستگاه‌های دیگر</string>
     <string name="group_background">پس‌زمینه</string>
     <string name="boot_title">اجرا هنگام روشن شدن گوشی</string>
     <string name="boot_summary">پس از راه‌اندازی دوباره، دانلودها ادامه پیدا می‌کنند</string>
@@ -41,6 +47,8 @@
     <string name="battery_summary">اندروید ممکن است دانلودهای طولانی را متوقف کند. برای اجازهٔ کار در پس‌زمینه لمس کنید.</string>
     <string name="battery_ok">اجازهٔ کار در پس‌زمینه داده شده است</string>
     <string name="group_network">شبکه</string>
+    <string name="wifi_title">فقط با وای‌فای</string>
+    <string name="wifi_summary">با اینترنت همراه، دانلودها منتظر وای‌فای می‌مانند</string>
     <string name="lan_title">دسترسی از دستگاه‌های دیگر</string>
     <string name="lan_summary">کامپیوترِ متصل به همین وای‌فای می‌تواند این Motrix را در مرورگر باز کند. ارتباط رمزگذاری نمی‌شود، پس فقط در شبکهٔ مطمئن روشنش کنید.</string>
     <string name="lan_address">در مرورگر دستگاهی روی همین شبکه باز کنید: %1$s\nنشانی سرور برای افزونهٔ Motrix در مرورگر رایانه: %2$s</string>

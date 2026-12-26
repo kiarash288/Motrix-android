@@ -22,26 +22,49 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.Executors
 
-/** Follows the active network and writes its addresses down for the server. */
-class NetworkMonitor(context: Context, private val file: File) {
+/** Follows the active network and writes down what the server has to know about it. */
+class NetworkMonitor(context: Context, private val file: File, private val prefs: Prefs, private val onChange: () -> Unit) {
     private val manager = context.system<ConnectivityManager>()
+    private var network: Network? = null
+    private var type: NetworkCapabilities? = null
+    private var properties: LinkProperties? = null
+    private var blocked = false
+    /** Android reached the internet through this network before. */
+    private var reached = false
+    private var written: String? = null
+    private var checkedAt = 0L
 
     @Volatile var dnsServers: List<InetAddress> = emptyList()
         private set
 
-    private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = update(network, properties)
+    /** Whether downloads that wait for the network can go on. */
+    @Volatile var isReady = false
+        private set
 
-        override fun onLost(network: Network) {
-            dnsServers = emptyList()
-            write(JSONObject())
+    private val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = update {
+            this@NetworkMonitor.network = network
+            type = null
+            properties = null
+            blocked = false
+            reached = false
+            // A new network is news, even if it looks like the last one.
+            written = null
         }
+
+        override fun onCapabilitiesChanged(network: Network, type: NetworkCapabilities) = update { this@NetworkMonitor.type = type }
+
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) =
+            update { this@NetworkMonitor.properties = properties }
+
+        override fun onBlockedStatusChanged(network: Network, blocked: Boolean) = update { this@NetworkMonitor.blocked = blocked }
+
+        override fun onLost(network: Network) = update { if (this@NetworkMonitor.network == network) this@NetworkMonitor.network = null }
     }
 
     fun start() {
-        val network = manager.activeNetwork
-        val properties = network?.let(manager::getLinkProperties)
-        if (network != null && properties != null) update(network, properties)
+        // Android tells about the active network at once, if there is one.
+        if (manager.activeNetwork == null) update { network = null }
         manager.registerDefaultNetworkCallback(callback)
     }
 
@@ -49,7 +72,31 @@ class NetworkMonitor(context: Context, private val file: File) {
         runCatching { manager.unregisterNetworkCallback(callback) }
     }
 
-    private fun update(network: Network, properties: LinkProperties) {
+    /** Also after a change of the settings. */
+    fun refresh() = update {}
+
+    /** A download lost its connection. Android then tries whether this network still leads to the internet. */
+    @Synchronized
+    fun check() {
+        val now = SystemClock.elapsedRealtime()
+        if (checkedAt > 0 && now - checkedAt < CHECK_INTERVAL) return
+        checkedAt = now
+        network?.let { manager.reportNetworkConnectivity(it, false) }
+    }
+
+    @Synchronized
+    private fun update(change: () -> Unit) {
+        change()
+        if (network == null || blocked) {
+            dnsServers = emptyList()
+            write(JSONObject())
+        } else {
+            // Android tells about a new network piece by piece.
+            describe(type ?: return, properties ?: return)
+        }
+    }
+
+    private fun describe(type: NetworkCapabilities, properties: LinkProperties) {
         dnsServers = properties.dnsServers
         val addresses = JSONArray()
         for (link in properties.linkAddresses) {
@@ -63,10 +110,15 @@ class NetworkMonitor(context: Context, private val file: File) {
         }
         val name = properties.interfaceName ?: "net0"
         val state = JSONObject().put("interfaces", JSONObject().put(name, addresses))
+        val reaches = type.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        if (reaches) reached = true
+        // Some networks never let Android find out, and still carry downloads.
+        if (reached) state.put("internet", if (reaches) "yes" else "no")
+        if (prefs.wifiOnly && !isOnWifi(type)) state.put("hold", true)
         // Port mapping needs the home router, which mobile data does not have.
         val gateway = properties.routes.mapNotNull { route -> route.gateway.takeIf { route.isDefaultRoute } }
             .firstOrNull { it is Inet4Address && !it.isAnyLocalAddress }
-        val phone = Lan.address(manager, network)
+        val phone = network?.let { Lan.address(manager, it) }
         if (gateway != null && phone != null) {
             state.put("route", JSONObject().put("gateway", gateway.hostAddress).put("address", phone))
         }
@@ -82,12 +134,28 @@ class NetworkMonitor(context: Context, private val file: File) {
         write(state)
     }
 
+    @Suppress("DEPRECATION")
+    private fun isOnWifi(type: NetworkCapabilities): Boolean {
+        // Old versions of Android do not tell what a VPN runs on.
+        val hidden = type.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && !type.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        return Lan.isWifi(type) || hidden && manager.allNetworks.any { manager.getNetworkCapabilities(it)?.let(Lan::isWifi) == true }
+    }
+
     private fun write(state: JSONObject) {
+        isReady = state.has("interfaces") && !state.has("hold") && state.optString("internet") != "no"
+        val text = state.toString()
+        if (text == written) return
+        written = text
         runCatching {
             val next = File(file.path + ".new")
-            next.writeText(state.toString())
+            next.writeText(text)
             next.renameTo(file)
         }
+        onChange()
+    }
+
+    private companion object {
+        const val CHECK_INTERVAL = 30_000L
     }
 }
 
@@ -201,10 +269,14 @@ object Lan {
         return manager.allNetworks.firstNotNullOfOrNull { address(manager, it) }
     }
 
+    /** Also for a VPN on top of it. */
+    fun isWifi(type: NetworkCapabilities) =
+        type.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || type.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+
     /** Null for mobile data and VPNs. */
     fun address(manager: ConnectivityManager, network: Network): String? {
         val type = manager.getNetworkCapabilities(network) ?: return null
-        if (!type.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !type.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return null
+        if (!isWifi(type) || type.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return null
         return manager.getLinkProperties(network)?.linkAddresses?.map { it.address }?.filterIsInstance<Inet4Address>()?.firstOrNull()?.hostAddress
     }
 }
