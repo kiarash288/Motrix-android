@@ -16,11 +16,16 @@ trap 'kill $emulator 2> /dev/null || tail -40 "$work/log"; wait $emulator || tru
 
 booted() {
   for _ in {1..150}; do
-    [ "$(timeout 10 adb shell getprop sys.boot_completed 2> /dev/null)" = 1 ] && return
+    if [ "$(timeout 10 adb shell getprop sys.boot_completed 2> /dev/null)" = 1 ] &&
+      timeout 10 adb shell pm path android > /dev/null 2>&1; then
+      echo "Android runs after $SECONDS s"
+      return
+    fi
     kill -0 $emulator 2> /dev/null || break
     sleep 2
   done
   tail -20 "$work/log"
+  timeout 20 adb logcat -d -b crash,system -t 300 || true
   return 1
 }
 booted
@@ -40,14 +45,16 @@ adb shell 'setenforce 0; stop; setprop sys.boot_completed 0; start'
 booted
 adb shell setenforce 1
 become unroot 2000
+booted
 
 # Android 16 sometimes stays on mobile data, where other devices cannot reach a phone.
 if [ "${api%.*}" -ge 30 ]; then
   for _ in {1..12}; do
     [[ $(adb shell ip -4 addr show wlan0 2> /dev/null) == *inet* ]] && break
-    adb shell su 0 cmd wifi connect-network AndroidWifi open > /dev/null 2>&1 || true
+    adb shell su 0 cmd wifi connect-network AndroidWifi open || true
     sleep 5
   done
+  booted
 fi
 
 timeout 900 node "$(dirname "$0")/device.mjs" "$apk" ${shots:+"$shots"}

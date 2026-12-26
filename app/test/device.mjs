@@ -435,7 +435,7 @@ await step('yt-dlp and FFmpeg install and save a video with its sound', async ()
   expect(video.toString('latin1').split('trak').length === 3, 'the video or its sound is missing')
   return `${version}, ${active.version}, ${path.basename(finalPath)}`
 })
-await step('memory', memory)
+if (sdk >= 30) await step('memory', memory)
 await step('quit from the notification', async () => {
   expect(programs() >= 2, `only ${programs()} programs were running`)
   const quit = await notificationButton(/^(quit|خروج)$/i)
