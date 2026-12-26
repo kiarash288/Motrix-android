@@ -1,5 +1,6 @@
 {
   "en-US": {
+    "plugins.card.plain.reviewBroadHost": "This plugin can read any website. Keep it on only if you trust it.",
     "settings.cards.appearance.desc": "Theme, language, colors",
     "settings.about.webVersionNote": "Install a newer APK to update this app.",
     "settings.advanced.configFile.serverTitle": "Configuration file",
@@ -19,6 +20,8 @@
     "panel.downloads.completionShutdown.requested": "Closing…",
     "android.waitingForInternet": "Waiting for internet",
     "android.waitingForWifi": "Waiting for Wi-Fi",
+    "android.tileUp": "Move tile up",
+    "android.tileDown": "Move tile down",
     "directoryPicker.title": "Select a folder",
     "directoryPicker.description": "Folders on this phone.",
     "directoryPicker.createHelp": "New folders stay if you cancel.",
@@ -30,6 +33,17 @@
     "task.error.hint.networkError": "Continues by itself if the phone was offline. Otherwise check the link or the proxy, then retry"
   },
   "fa": {
+    "trackers.sync.details.sources": "منابع",
+    "trackers.sync.details.candidates": "پیشنهادها",
+    "trackers.sync.details.history": "تاریخچه",
+    "plugins.card.plain.reviewBroadHost": "این افزونه می‌تواند هر وب‌سایتی را بخواند. فقط اگر به آن اعتماد دارید روشن نگه دارید.",
+    "plugins.permission.files.selected.read.strong": "خواندن فایل‌هایی که خودتان انتخاب می‌کنید",
+    "plugins.permission.files.selected.read.plain": "برای هر کار باید خودتان فایل را انتخاب کنید. به فایل‌های دیگر دسترسی ندارد.",
+    "plugins.permission.files.selected.write.strong": "ذخیرهٔ یک فایل تازه",
+    "plugins.permission.files.selected.write.plain": "در جایی که تأیید می‌کنید ذخیره می‌شود و جای فایل‌های موجود را نمی‌گیرد.",
+    "panel.dashboard.activity.weekday.mon": "د",
+    "panel.dashboard.activity.weekday.wed": "چ",
+    "panel.dashboard.activity.weekday.fri": "ج",
     "settings.cards.appearance.desc": "پوسته، زبان، رنگ‌ها",
     "settings.about.webVersionNote": "برای به‌روزرسانی، فایل APK جدیدتر را نصب کنید.",
     "settings.advanced.configFile.serverTitle": "فایل تنظیمات",
@@ -56,6 +70,8 @@
     "panel.downloads.completionShutdown.requested": "در حال بستن…",
     "android.waitingForInternet": "منتظر اینترنت",
     "android.waitingForWifi": "منتظر وای‌فای",
+    "android.tileUp": "بالا بردن کاشی",
+    "android.tileDown": "پایین بردن کاشی",
     "panel.downloads.action.redownload": "دانلود دوباره",
     "panel.downloads.action.redownloadWithDialog": "دانلود دوباره با گزینه‌ها…",
     "panel.downloads.action.redownloadTooltipBatch": "دانلود دوبارهٔ {{n}} مورد از {{total}} مورد انتخاب‌شده",

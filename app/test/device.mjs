@@ -453,8 +453,8 @@ await step('yt-dlp and FFmpeg install and save a video with its sound', async ()
   const { taskId } = await rpc('command', 'createTask', { type: 'http', uris: [`${web}/clip/watch.html`], parseAsVideo: true, saveDir: '/storage/emulated/0/Download/Motrix' })
   const { finalPath } = await until('the video', async () => {
     const task = await rpc('query', 'getTaskDetail', taskId)
-    expect(task.status !== 'error', task.errorMessage)
-    return task.status === 'completed' && task
+    expect(task.status === 'completed', JSON.stringify(task).slice(0, 1500))
+    return task
   })
   const video = execFileSync('adb', ['exec-out', `cat '${finalPath}'`])
   expect(video.toString('latin1').split('trak').length === 3, 'the video or its sound is missing')

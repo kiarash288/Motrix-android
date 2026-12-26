@@ -44,12 +44,7 @@
       // A session ends after a week. The app knows the password.
       if (signedIn && !status.authed) native.signIn()
       signedIn = status.authed
-      // Shows "Open file" and "Open folder", which the page hides on servers.
-      return json({
-        ...status,
-        canLogout: false,
-        nasCapabilities: { settings: false, torrentPicker: false, clientGateway: false, ...status.nasCapabilities, fileActions: true },
-      })
+      return json({ ...status, canLogout: false })
     }
     return response
   }
@@ -107,6 +102,9 @@
         target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }))
         return true
       }
+      // The first button leaves the settings of the dashboard without a change.
+      const cancel = document.querySelector('[data-slot="dashboard-configure-toolbar"] button')
+      if (cancel) return cancel.click(), true
       if (location.hash && location.hash !== '#/') {
         if (events) emit('event:navigateTo', '/')
         else location.hash = '#/'

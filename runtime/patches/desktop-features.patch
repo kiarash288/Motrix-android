@@ -1,3 +1,51 @@
+diff --git a/scripts/vite-app-locales.ts b/scripts/vite-app-locales.ts
+index 56141ba..363f366 100644
+--- a/scripts/vite-app-locales.ts
++++ b/scripts/vite-app-locales.ts
+@@ -21,16 +21,17 @@ export function appLocaleProjection(
+         | Record<string, unknown>
+         | undefined
+       const media = integration?.media as Record<string, unknown> | undefined
+-      if (host !== 'renderer.web') delete integration?.fnos
++      // The app on the phone also shows what upstream has on a computer only.
++      if (host === 'renderer.web')
++        return { code: JSON.stringify(catalog), map: null }
++      delete integration?.fnos
+       // Media settings save feedback describes a different host action in each UI.
+       if (host === 'renderer') {
+         delete media?.restartHint
+         // Electron localizes the unavailable media pipeline at the IPC boundary.
+         delete media?.pipelineUnavailable
+       }
+-      if (host === 'renderer.web') delete media?.desktopSavedHint
+       if (host === 'renderer') delete picker?.installServerTool
+-      if (host === 'renderer.web') delete picker?.installTool
+       if (host === 'renderer') {
+         // The desktop shell sends the localized extraction failure over IPC.
+         const errors = catalog.errors as
+@@ -42,22 +43,6 @@ export function appLocaleProjection(
+       }
+       if (host === 'renderer')
+         return { code: JSON.stringify(catalog), map: null }
+-      if (host === 'renderer.web') {
+-        const tool = media?.ytdlp as Record<string, unknown> | undefined
+-        if (tool)
+-          for (const key of [
+-            'description',
+-            'refresh',
+-            'pendingPath',
+-            'binaryPath',
+-            'binaryPathDesc',
+-            'binaryPathPlaceholder',
+-            'manual',
+-            'pythonUnavailable',
+-          ])
+-            delete tool[key]
+-        return { code: JSON.stringify(catalog), map: null }
+-      }
+       // Tool controls are rendered in the UI; the host retains extraction errors.
+       if (media) delete media.ytdlp
+       const task = catalog.task as Record<string, unknown> | undefined
 diff --git a/src/core/download/android-network.ts b/src/core/download/android-network.ts
 new file mode 100644
 index 0000000..5dec4b9
@@ -611,8 +659,28 @@ index b358461..2d36a51 100644
    const root = createRoot(rootContainer)
  
    if (windowId === 'add-task') {
+diff --git a/src/renderer/components/add-task/advanced-panel.tsx b/src/renderer/components/add-task/advanced-panel.tsx
+index 6f0fec0..a1900ee 100644
+--- a/src/renderer/components/add-task/advanced-panel.tsx
++++ b/src/renderer/components/add-task/advanced-panel.tsx
+@@ -359,6 +359,7 @@ function DenseField({
+             {multiline ? (
+               <Textarea
+                 {...field}
++                dir="ltr"
+                 placeholder={placeholder}
+                 value={typeof field.value === 'string' ? field.value : ''}
+                 onChange={(e) => field.onChange(e.target.value)}
+@@ -368,6 +369,7 @@ function DenseField({
+             ) : (
+               <Input
+                 {...field}
++                dir={type === 'number' ? undefined : 'ltr'}
+                 type={type}
+                 min={min}
+                 max={max}
 diff --git a/src/renderer/components/add-task/media-draft-panel.tsx b/src/renderer/components/add-task/media-draft-panel.tsx
-index 3808b9e..06b3aa3 100644
+index 3808b9e..fa501f9 100644
 --- a/src/renderer/components/add-task/media-draft-panel.tsx
 +++ b/src/renderer/components/add-task/media-draft-panel.tsx
 @@ -3,7 +3,6 @@ import { Button } from '@renderer/components/ui/button'
@@ -642,6 +710,72 @@ index 3808b9e..06b3aa3 100644
            )}
          </p>
          {onOpenSettings && (
+@@ -96,7 +92,7 @@ export function MediaDraftPanel({
+           <Button
+             size="sm"
+             variant="ghost"
+-            className="-ms-1 h-6 px-1 text-xs text-muted-foreground"
++            className="-ms-1 h-6 px-1 text-xs text-muted-foreground max-md:h-auto max-md:max-w-full max-md:flex-wrap max-md:justify-start max-md:gap-y-0 max-md:py-1"
+             aria-label={t('mediaPicker.choose')}
+             title={t('mediaPicker.choose')}
+             aria-expanded={false}
+diff --git a/src/renderer/components/add-task/media-options.tsx b/src/renderer/components/add-task/media-options.tsx
+index f1bd905..c8f2ed6 100644
+--- a/src/renderer/components/add-task/media-options.tsx
++++ b/src/renderer/components/add-task/media-options.tsx
+@@ -141,7 +141,11 @@ export function MediaCard({
+             </SelectContent>
+           </Select>
+         ) : (
+-          <p className="truncate text-sm font-semibold leading-6" title={title}>
++          <p
++            dir="auto"
++            className="truncate text-left text-sm font-semibold leading-6 max-md:line-clamp-2 max-md:whitespace-normal max-md:leading-5 rtl:text-right"
++            title={title}
++          >
+             {title}
+           </p>
+         )}
+diff --git a/src/renderer/components/add-task/torrent-info-header.tsx b/src/renderer/components/add-task/torrent-info-header.tsx
+index 941d198..7b14dd5 100644
+--- a/src/renderer/components/add-task/torrent-info-header.tsx
++++ b/src/renderer/components/add-task/torrent-info-header.tsx
+@@ -24,7 +24,7 @@ export function TorrentInfoHeader({ onClear }: TorrentInfoHeaderProps) {
+         {t('common.name')}
+       </span>
+       <span
+-        className="min-w-0 flex-1 truncate text-sm font-medium text-foreground [direction:rtl] [text-align:left]"
++        className="min-w-0 flex-1 truncate text-sm font-medium text-foreground [direction:rtl] [text-align:left] max-md:line-clamp-2 max-md:whitespace-normal max-md:break-all max-md:[direction:ltr] max-md:rtl:text-right"
+         title={meta.name}
+       >
+         {meta.name}
+diff --git a/src/renderer/components/create-torrent/creator-sections.tsx b/src/renderer/components/create-torrent/creator-sections.tsx
+index b02ecb7..47860c9 100644
+--- a/src/renderer/components/create-torrent/creator-sections.tsx
++++ b/src/renderer/components/create-torrent/creator-sections.tsx
+@@ -193,6 +193,7 @@ export function TorrentSummary({
+           <TorrentFileIcon className="size-5" />
+         </span>
+         <h2
++          dir="auto"
+           className="min-w-0 truncate text-base font-semibold leading-5 tracking-tight"
+           title={filename}
+         >
+diff --git a/src/renderer/components/desktop-kit/hooks/use-compact-header.ts b/src/renderer/components/desktop-kit/hooks/use-compact-header.ts
+index 2f54ce2..62f3588 100644
+--- a/src/renderer/components/desktop-kit/hooks/use-compact-header.ts
++++ b/src/renderer/components/desktop-kit/hooks/use-compact-header.ts
+@@ -14,3 +14,10 @@ export function useCompactHeader(): boolean {
+   if (!ctx) return false
+   return ctx.isMobile || ctx.state === 'collapsed'
+ }
++
++/** Width of a toolbar button. A finger needs more room than a mouse pointer. */
++export function useToolbarButtonSize(): number {
++  const compact = useCompactHeader()
++  if (!compact) return 30
++  return window.matchMedia?.('(pointer: coarse)').matches ? 36 : 24
++}
 diff --git a/src/renderer/components/desktop-kit/inspector-drawer.tsx b/src/renderer/components/desktop-kit/inspector-drawer.tsx
 index eb97b22..ca7d9eb 100644
 --- a/src/renderer/components/desktop-kit/inspector-drawer.tsx
@@ -702,8 +836,87 @@ index eb97b22..ca7d9eb 100644
                      onKeyDown={(event) => {
                        if (
                          !['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(
+diff --git a/src/renderer/components/desktop-kit/panel/header-action-button.tsx b/src/renderer/components/desktop-kit/panel/header-action-button.tsx
+index 817c41b..cc88a1e 100644
+--- a/src/renderer/components/desktop-kit/panel/header-action-button.tsx
++++ b/src/renderer/components/desktop-kit/panel/header-action-button.tsx
+@@ -12,7 +12,7 @@ import { useCompactHeader } from '../hooks/use-compact-header'
+ // Keep the glyph geometrically centered inside that target; the complete
+ // button stays on the shared WindowChrome centerline.
+ export const COMPACT_ACTION_CLASS =
+-  'size-7 p-0 [&>svg]:size-4 [&>svg]:opacity-50 hover:[&>svg]:opacity-75 focus-visible:[&>svg]:opacity-75'
++  'size-7 pointer-coarse:size-9 p-0 [&>svg]:size-4 [&>svg]:opacity-50 hover:[&>svg]:opacity-75 focus-visible:[&>svg]:opacity-75'
+ 
+ /**
+  * A PanelShell header action that adapts to the compact header: full mode
+diff --git a/src/renderer/components/desktop-kit/toolbar/toolbar-button.tsx b/src/renderer/components/desktop-kit/toolbar/toolbar-button.tsx
+index ef23d94..bbdd553 100644
+--- a/src/renderer/components/desktop-kit/toolbar/toolbar-button.tsx
++++ b/src/renderer/components/desktop-kit/toolbar/toolbar-button.tsx
+@@ -10,7 +10,7 @@ import type { ComponentProps, ReactElement } from 'react'
+ 
+ const controlClassName = cn(
+   buttonVariants({ variant: 'ghost', size: 'icon' }),
+-  'app-no-drag toolbar-button relative size-[30px] compact-header:size-6 rounded-full text-foreground bg-transparent transition-colors duration-150 active:duration-0 motion-reduce:transition-none hover:bg-accent active:bg-accent [&>svg]:size-[18px] compact-header:[&>svg]:size-4 [&>svg]:opacity-90 focus-visible:ring-1 focus-visible:ring-[#7388a3] dark:focus-visible:ring-[#97aac4] aria-pressed:bg-accent data-popup-open:bg-accent'
++  'app-no-drag toolbar-button relative size-[30px] compact-header:size-6 compact-header:pointer-coarse:size-9 rounded-full text-foreground bg-transparent transition-colors duration-150 active:duration-0 motion-reduce:transition-none hover:bg-accent active:bg-accent [&>svg]:size-[18px] compact-header:[&>svg]:size-4 compact-header:pointer-coarse:[&>svg]:size-5 [&>svg]:opacity-90 focus-visible:ring-1 focus-visible:ring-[#7388a3] dark:focus-visible:ring-[#97aac4] aria-pressed:bg-accent data-popup-open:bg-accent'
+ )
+ 
+ function withTooltip(control: ReactElement, label?: string) {
+diff --git a/src/renderer/components/desktop-kit/toolbar/toolbar-group.tsx b/src/renderer/components/desktop-kit/toolbar/toolbar-group.tsx
+index 4299158..3dc4f08 100644
+--- a/src/renderer/components/desktop-kit/toolbar/toolbar-group.tsx
++++ b/src/renderer/components/desktop-kit/toolbar/toolbar-group.tsx
+@@ -14,7 +14,7 @@ export function ToolbarGroup({
+     <div
+       {...props}
+       className={cn(
+-        'app-no-drag toolbar-glass-surface flex h-9 shrink-0 items-center gap-1 rounded-full border border-border/70 bg-background/70 p-0.5 compact-header:h-[30px]',
++        'app-no-drag toolbar-glass-surface flex h-9 shrink-0 items-center gap-1 rounded-full border border-border/70 bg-background/70 p-0.5 compact-header:h-[30px] compact-header:pointer-coarse:h-[42px]',
+         className
+       )}
+     >
+diff --git a/src/renderer/components/desktop-kit/toolbar/toolbar-search.tsx b/src/renderer/components/desktop-kit/toolbar/toolbar-search.tsx
+index a012d0c..3744df6 100644
+--- a/src/renderer/components/desktop-kit/toolbar/toolbar-search.tsx
++++ b/src/renderer/components/desktop-kit/toolbar/toolbar-search.tsx
+@@ -10,7 +10,7 @@ import {
+   useRef,
+   useState,
+ } from 'react'
+-import { useCompactHeader } from '../hooks/use-compact-header'
++import { useToolbarButtonSize } from '../hooks/use-compact-header'
+ import { ToolbarButton } from './toolbar-button'
+ import { ToolbarGroup } from './toolbar-group'
+ 
+@@ -51,7 +51,7 @@ export function ToolbarSearch({
+   width = 230,
+   ...props
+ }: ToolbarSearchProps) {
+-  const compact = useCompactHeader()
++  const buttonSize = useToolbarButtonSize()
+   const [requested, setRequested] = useState(false)
+   const expanded =
+     (controlledExpanded ?? requested) || Boolean(value.trim()) || keepExpanded
+@@ -109,7 +109,7 @@ export function ToolbarSearch({
+         expanded &&
+           'min-w-20 shrink has-[input:focus]:border-[#7388a3] dark:has-[input:focus]:border-[#97aac4]'
+       )}
+-      style={{ width: expanded ? width : compact ? 30 : 36 }}
++      style={{ width: expanded ? width : buttonSize + 6 }}
+     >
+       {expanded ? (
+         <>
+@@ -144,7 +144,7 @@ export function ToolbarSearch({
+                 requestExpanded(false)
+               } else onEmptyEscape?.()
+             }}
+-            className="h-[30px] w-full min-w-0 border-0 bg-transparent px-1 text-[13px] outline-none placeholder:text-muted-foreground compact-header:h-6 compact-header:text-xs"
++            className="h-[30px] w-full min-w-0 border-0 bg-transparent px-1 text-[13px] outline-none placeholder:text-muted-foreground compact-header:h-6 compact-header:text-xs compact-header:pointer-coarse:h-9 compact-header:pointer-coarse:text-sm"
+           />
+           {value.length > 0 && (
+             <ToolbarButton
 diff --git a/src/renderer/components/file-list/file-list.tsx b/src/renderer/components/file-list/file-list.tsx
-index ec79468..bde2594 100644
+index ec79468..fc4d5a1 100644
 --- a/src/renderer/components/file-list/file-list.tsx
 +++ b/src/renderer/components/file-list/file-list.tsx
 @@ -2,7 +2,9 @@ import { MiddleEllipsis } from '@renderer/components/desktop-kit/middle-ellipsis
@@ -753,7 +966,7 @@ index ec79468..bde2594 100644
              <div className="mt-2 flex items-center gap-2 font-medium">
                <span className="size-4 shrink-0" aria-hidden="true" />
                <span className="min-w-0 flex-1 truncate">
-@@ -131,6 +140,34 @@ export function FileList<T extends BaseFileRow = BaseFileRow>({
+@@ -131,6 +140,39 @@ export function FileList<T extends BaseFileRow = BaseFileRow>({
          const isSelected = selectedSet.has(file.index)
          const extension = extractExtension(file.path)
          const fileType = extension.slice(1) || '—'
@@ -761,9 +974,10 @@ index ec79468..bde2594 100644
 +          ? renderRowSize(file)
 +          : formatBytes(file.size)
 +        if (phone) {
-+          const { start, ellipsis, end } = getPathDisplayParts(file.path, 56)
++          const { start, ellipsis, end } = getPathDisplayParts(file.path, 44)
 +          return (
-+            <div
++            // biome-ignore lint/a11y/noLabelWithoutControl: Checkbox renders the control.
++            <label
 +              className={cn(
 +                'flex h-full items-center gap-2 border-b border-border/50 px-3 text-xs',
 +                isSelected && 'bg-accent/30'
@@ -775,20 +989,24 @@ index ec79468..bde2594 100644
 +                disabled={readOnly}
 +                aria-label={file.path}
 +              />
-+              <span className="line-clamp-2 min-w-0 flex-1 break-all">
-+                <bdi title={file.path}>{start + ellipsis + end}</bdi>
++              <span
++                dir="auto"
++                title={file.path}
++                className="line-clamp-2 min-w-0 flex-1 break-all text-left rtl:text-right"
++              >
++                {start + ellipsis + end}
 +              </span>
 +              <span className="flex shrink-0 flex-col items-end tabular-nums text-muted-foreground">
 +                <span>{size}</span>
 +                {renderRowTrailing?.(file)}
 +              </span>
-+            </div>
++            </label>
 +          )
 +        }
          return (
            <div
              className={cn(
-@@ -160,7 +197,7 @@ export function FileList<T extends BaseFileRow = BaseFileRow>({
+@@ -160,7 +202,7 @@ export function FileList<T extends BaseFileRow = BaseFileRow>({
                {fileType}
              </span>
              <span className="w-18 shrink-0 truncate text-end text-xs tabular-nums text-muted-foreground">
@@ -797,6 +1015,26 @@ index ec79468..bde2594 100644
              </span>
              {renderRowTrailing && (
                <span className="w-14 shrink-0 truncate text-end">
+diff --git a/src/renderer/components/settings-kit/settings-form-row.tsx b/src/renderer/components/settings-kit/settings-form-row.tsx
+index 605cd6a..4235783 100644
+--- a/src/renderer/components/settings-kit/settings-form-row.tsx
++++ b/src/renderer/components/settings-kit/settings-form-row.tsx
+@@ -1,10 +1,14 @@
+ import { FormItem, FormMessage } from '@renderer/components/ui/form'
+ import type { ReactNode } from 'react'
+ 
++/** On a phone a wide control goes below its label, not out of the dialog. */
++export const settingsRowClassName =
++  'flex items-start justify-between gap-4 max-md:flex-wrap max-md:gap-y-2 max-md:[&>*]:max-w-full max-md:[&>:first-child]:flex-[1_1_8rem]'
++
+ /** Keep errors below the row without changing its label/control layout. */
+ export function SettingsFormRow({
+   children,
+-  className = 'flex items-start justify-between gap-4',
++  className = settingsRowClassName,
+ }: {
+   children: ReactNode
+   className?: string
 diff --git a/src/renderer/components/ui/dropdown-menu.tsx b/src/renderer/components/ui/dropdown-menu.tsx
 index 882488e..952ee51 100644
 --- a/src/renderer/components/ui/dropdown-menu.tsx
@@ -941,6 +1179,258 @@ index 0000000..9ccec45
 +  // Fails before the user signed in. Then the next event tells.
 +  transport.invoke(Queries.GetStats).then(receive, () => {})
 +}
+diff --git a/src/renderer/platform/nas.ts b/src/renderer/platform/nas.ts
+index aa5a9b8..50c981c 100644
+--- a/src/renderer/platform/nas.ts
++++ b/src/renderer/platform/nas.ts
+@@ -10,6 +10,7 @@ export const isSynology = () =>
+   useOperatorSession.getState().status?.mode === 'synologyDsm'
+ export const hasHostFileActions = () =>
+   __MOTRIX_TARGET__ === 'electron' ||
++  'MotrixAndroid' in window ||
+   useOperatorSession.getState().status?.mode === 'fnosGateway' ||
+   useOperatorSession.getState().status?.nasCapabilities?.fileActions === true
+ export const hasNasTorrentPicker = () =>
+diff --git a/src/renderer/routes/dashboard/components/dashboard-grid.test.tsx b/src/renderer/routes/dashboard/components/dashboard-grid.test.tsx
+index a363840..89f36f7 100644
+--- a/src/renderer/routes/dashboard/components/dashboard-grid.test.tsx
++++ b/src/renderer/routes/dashboard/components/dashboard-grid.test.tsx
+@@ -442,27 +442,17 @@ describe('DashboardGrid', () => {
+ 
+     observer.triggerWidth(559)
+ 
+-    await waitFor(() => {
+-      expect(
+-        screen.queryByRole('button', { name: /Presets|预设/i })
+-      ).not.toBeInTheDocument()
+-    })
+-    expect(
+-      screen.getByRole('button', { name: /Configure|配置/i })
+-    ).toBeDisabled()
++    await waitFor(() =>
++      expect(document.body).not.toHaveClass('is-dashboard-dragging')
++    )
+     expect(
+-      screen.queryByRole('button', { name: /Tile size|卡片尺寸/i })
+-    ).not.toBeInTheDocument()
+-    expect(document.body).not.toHaveClass('is-dashboard-dragging')
++      screen.getByRole('button', { name: /Presets|预设/i })
++    ).toBeInTheDocument()
+     expect(grid.style.touchAction).toBe('')
+     expect(releasePointerCapture).toHaveBeenCalledWith(7)
+ 
+     observer.triggerWidth(560)
+-    const configure = screen.getByRole('button', { name: /Configure|配置/i })
+-    await waitFor(() => expect(configure).toBeEnabled())
+-    fireEvent.click(configure)
+-
+-    const secondDragHandle = getDragHandle('engine')
++    const secondDragHandle = await waitFor(() => getDragHandle('engine'))
+     const { releasePointerCapture: releaseOnUnmount } =
+       mockPointerCapture(secondDragHandle)
+     fireEvent.pointerDown(secondDragHandle, {
+@@ -478,6 +468,30 @@ describe('DashboardGrid', () => {
+     expect(releaseOnUnmount).toHaveBeenCalledWith(8)
+   })
+ 
++  it('moves a tile with buttons in a narrow window', async () => {
++    const observer = stubResizeObserver()
++    renderDefaultGrid()
++    observer.triggerWidth(359)
++    enterConfigureMode()
++
++    const order = () =>
++      [...document.querySelectorAll('[data-dashboard-tile-id]')]
++        .map((tile) => tile.getAttribute('data-dashboard-tile-id'))
++        .join(' ')
++    const buttons = (id: string) =>
++      within(screen.getByTestId(`dashboard-tile-${id}`)).getAllByRole('button')
++    expect(order()).toBe(
++      'engine speedLimit speedUp speedDown active transfer activity'
++    )
++    expect(buttons('engine')[0]).toBeDisabled()
++    fireEvent.click(buttons('engine')[1])
++    // A wide tile goes past the two that would not fit beside each other.
++    fireEvent.click(buttons('active')[0])
++    expect(order()).toBe(
++      'speedLimit engine active speedUp speedDown transfer activity'
++    )
++  })
++
+   it('exposes configure actions in a keyboard-accessible toolbar', async () => {
+     const user = userEvent.setup()
+     renderDefaultGrid()
+@@ -1557,9 +1571,6 @@ describe('DashboardGrid', () => {
+               ).not.toBeInTheDocument()
+             })
+             expect(grid.style.touchAction).toBe('')
+-            expect(
+-              screen.getByRole('button', { name: /Configure|配置/i })
+-            ).toBeDisabled()
+           } else {
+             unmount()
+             expect(
+diff --git a/src/renderer/routes/dashboard/components/dashboard-grid.tsx b/src/renderer/routes/dashboard/components/dashboard-grid.tsx
+index c58c264..fab9709 100644
+--- a/src/renderer/routes/dashboard/components/dashboard-grid.tsx
++++ b/src/renderer/routes/dashboard/components/dashboard-grid.tsx
+@@ -52,6 +52,7 @@ import {
+   normalizeDashboardLayout,
+   resizeTile,
+   setTileEnabled,
++  stepTile,
+ } from '../layout/dashboard-layout'
+ import {
+   applyDashboardPreset,
+@@ -908,7 +909,7 @@ export function DashboardGrid({
+     if (!editing) setDraftTiles(normalizedTiles)
+   }, [editing, normalizedTiles])
+ 
+-  const configurationUnavailable = configureDisabled || narrow
++  const configurationUnavailable = configureDisabled
+   const gridTiles = editing
+     ? draftTiles.filter((tile) => tile.enabled)
+     : normalizedTiles.filter((tile) => tile.enabled)
+@@ -1018,6 +1019,15 @@ export function DashboardGrid({
+     [cancelActiveInteraction]
+   )
+ 
++  const stepDraftTile = useCallback((id: DashboardTileId, step: -1 | 1) => {
++    setSaveError(false)
++    setPreviousPresetDraft(null)
++    setDraftTiles((tiles) => {
++      const result = stepTile(tiles, id, step)
++      return result.ok ? result.tiles : tiles
++    })
++  }, [])
++
+   const applyPreset = useCallback(
+     (id: DashboardLayoutPresetId) => {
+       cancelActiveInteraction()
+@@ -1307,6 +1317,11 @@ export function DashboardGrid({
+     return () => observer.disconnect()
+   }, [])
+ 
++  // Only the wide canvas has places to drag a tile to.
++  useEffect(() => {
++    if (narrow) cancelActiveInteraction()
++  }, [narrow, cancelActiveInteraction])
++
+   useEffect(
+     () => () => {
+       const session = interactionSessionRef.current
+@@ -1574,6 +1589,8 @@ export function DashboardGrid({
+                   tile.id
+                 )}
+                 editing={editing}
++                onStep={narrow ? stepDraftTile : undefined}
++                canStep={(step) => stepTile(draftTiles, tile.id, step).ok}
+                 dragging={draggingId === tile.id}
+                 labels={{
+                   drag: label.drag,
+diff --git a/src/renderer/routes/dashboard/components/dashboard-tile-frame.tsx b/src/renderer/routes/dashboard/components/dashboard-tile-frame.tsx
+index 38b334c..b36d6ca 100644
+--- a/src/renderer/routes/dashboard/components/dashboard-tile-frame.tsx
++++ b/src/renderer/routes/dashboard/components/dashboard-tile-frame.tsx
+@@ -1,5 +1,7 @@
+ import {
+   CheckIcon,
++  ChevronDownIcon,
++  ChevronUpIcon,
+   DragIcon,
+   PanelCompactIcon,
+   PanelHeaderIcon,
+@@ -72,6 +74,9 @@ export interface DashboardTileFrameProps {
+   ) => void
+   onResize?: (id: DashboardTileId, span: DashboardTileSpan) => void
+   onRemove?: (id: DashboardTileId) => void
++  /** Set in the single column of a narrow window, where tiles are not dragged. */
++  onStep?: (id: DashboardTileId, step: -1 | 1) => void
++  canStep?: (step: -1 | 1) => boolean
+ }
+ 
+ function ControlTooltip({
+@@ -101,6 +106,8 @@ export function DashboardTileFrame({
+   onResizeHandlePointerDown,
+   onResize,
+   onRemove,
++  onStep,
++  canStep,
+ }: DashboardTileFrameProps) {
+   const { t } = useTranslation()
+   const direction = useDirection()
+@@ -150,21 +157,48 @@ export function DashboardTileFrame({
+             )}
+             aria-hidden
+           />
+-          <div className="absolute top-2 right-2 z-20 flex items-center gap-1 rounded-md border bg-background/95 p-1 shadow-sm backdrop-blur">
+-            <ControlTooltip label={labels.drag}>
+-              <Button
+-                type="button"
+-                variant="ghost"
+-                size="icon-xs"
+-                aria-label={labels.drag}
+-                className="cursor-grab"
+-                onPointerDown={(event) =>
+-                  onDragHandlePointerDown?.(tile.id, event)
+-                }
+-              >
+-                <DragIcon aria-hidden />
+-              </Button>
+-            </ControlTooltip>
++          <div
++            className={cn(
++              'absolute top-2 end-2 z-20 flex items-center gap-1 rounded-md border bg-background/95 p-1 shadow-sm backdrop-blur',
++              onStep && '[&_button]:size-9'
++            )}
++          >
++            {onStep ? (
++              ([-1, 1] as const).map((step) => (
++                <Button
++                  key={step}
++                  type="button"
++                  variant="ghost"
++                  size="icon-xs"
++                  aria-label={t(
++                    step < 0 ? 'android.tileUp' : 'android.tileDown'
++                  )}
++                  disabled={!canStep?.(step)}
++                  onClick={() => onStep(tile.id, step)}
++                >
++                  {step < 0 ? (
++                    <ChevronUpIcon aria-hidden />
++                  ) : (
++                    <ChevronDownIcon aria-hidden />
++                  )}
++                </Button>
++              ))
++            ) : (
++              <ControlTooltip label={labels.drag}>
++                <Button
++                  type="button"
++                  variant="ghost"
++                  size="icon-xs"
++                  aria-label={labels.drag}
++                  className="cursor-grab"
++                  onPointerDown={(event) =>
++                    onDragHandlePointerDown?.(tile.id, event)
++                  }
++                >
++                  <DragIcon aria-hidden />
++                </Button>
++              </ControlTooltip>
++            )}
+             <ControlTooltip label={labels.remove}>
+               <Button
+                 type="button"
+@@ -291,6 +325,7 @@ export function DashboardTileFrame({
+             variant="ghost"
+             size="icon-xs"
+             aria-label={labels.resize ?? labels.sizeGroup}
++            hidden={Boolean(onStep)}
+             className="absolute right-0 bottom-0 z-20 size-5 touch-none cursor-nwse-resize rounded-tl-md rounded-tr-none rounded-br-[inherit] rounded-bl-none border border-border/60 bg-background/90 text-muted-foreground shadow-sm backdrop-blur hover:bg-accent/90 hover:text-foreground dark:bg-background/80"
+             onPointerDown={(event) =>
+               onResizeHandlePointerDown?.(tile.id, event)
 diff --git a/src/renderer/routes/dashboard/dashboard-page.tsx b/src/renderer/routes/dashboard/dashboard-page.tsx
 index b5317eb..732f9b9 100644
 --- a/src/renderer/routes/dashboard/dashboard-page.tsx
@@ -954,6 +1444,127 @@ index b5317eb..732f9b9 100644
      >
        <DashboardGrid
          layout={layout}
+diff --git a/src/renderer/routes/dashboard/layout/dashboard-layout.test.ts b/src/renderer/routes/dashboard/layout/dashboard-layout.test.ts
+index 576844d..896b1bd 100644
+--- a/src/renderer/routes/dashboard/layout/dashboard-layout.test.ts
++++ b/src/renderer/routes/dashboard/layout/dashboard-layout.test.ts
+@@ -14,6 +14,7 @@ import {
+   normalizeDashboardLayout,
+   resizeTile,
+   setTileEnabled,
++  stepTile,
+ } from './dashboard-layout'
+ 
+ const disabledKnownTiles: DashboardTileLayout[] =
+@@ -229,6 +230,26 @@ describe('dashboard-layout engine', () => {
+     expect(base).toEqual(before)
+   })
+ 
++  it('steps a tile through a full canvas in reading order', () => {
++    const order = (tiles: DashboardTileLayout[], id: string, step: -1 | 1) => {
++      const result = stepTile(tiles, id as DashboardTileLayout['id'], step)
++      if (!result.ok) return result.reason
++      expect(result.tiles).toHaveLength(tiles.length)
++      expect(normalizeDashboardLayout(result.tiles)).toEqual(result.tiles)
++      return enabledTiles(result.tiles)
++        .map((tile) => tile.id)
++        .join(' ')
++    }
++    expect(order(fullCanvas(), 'engine', -1)).toBe('insufficient-space')
++    expect(order(fullCanvas(), 'engine', 1)).toBe(
++      'speedLimit engine speedUp speedDown active transfer activity'
++    )
++    expect(order(fullCanvas(), 'activity', -1)).toBe(
++      'engine speedLimit speedUp speedDown activity active transfer'
++    )
++    expect(order(fullCanvas(), 'activity', 1)).toBe('insufficient-space')
++  })
++
+   it('reports insufficient space without disabling an enabled tile', () => {
+     const saturated = fullCanvas()
+     const before = structuredClone(saturated)
+diff --git a/src/renderer/routes/dashboard/layout/dashboard-layout.ts b/src/renderer/routes/dashboard/layout/dashboard-layout.ts
+index 02cd881..68f0a76 100644
+--- a/src/renderer/routes/dashboard/layout/dashboard-layout.ts
++++ b/src/renderer/routes/dashboard/layout/dashboard-layout.ts
+@@ -230,6 +230,51 @@ export function moveTile(
+   return packed ? successful(packed) : failed('insufficient-space')
+ }
+ 
++/**
++ * Moves a tile up or down in the single column of a narrow window. The tiles
++ * keep their places on the 4x3 canvas, so it goes past as many tiles as it
++ * takes until all of them fit there in the new order.
++ */
++export function stepTile(
++  tiles: DashboardTileLayout[],
++  id: DashboardTileId,
++  step: -1 | 1
++): DashboardLayoutMutationResult {
++  const rest = canonicalizeDashboardTileOrder(tiles).filter(
++    (tile) => tile.enabled
++  )
++  const from = rest.findIndex((tile) => tile.id === id)
++  if (from < 0) return failed('insufficient-space')
++  const [moved] = rest.splice(from, 1)
++  for (let to = from + step; to >= 0 && to <= rest.length; to += step) {
++    const placed = placeInOrder(rest.toSpliced(to, 0, moved))
++    if (placed)
++      return successful([...placed, ...tiles.filter((tile) => !tile.enabled)])
++  }
++  return failed('insufficient-space')
++}
++
++function placeInOrder(
++  order: DashboardTileLayout[]
++): DashboardTileLayout[] | null {
++  const placed: DashboardTileLayout[] = []
++  let cell = 0
++  for (const tile of order) {
++    let slot: DashboardTileLayout | undefined
++    for (; !slot && cell < DASHBOARD_COLUMNS * DASHBOARD_ROWS; cell += 1) {
++      const candidate = {
++        ...tile,
++        x: cell % DASHBOARD_COLUMNS,
++        y: Math.floor(cell / DASHBOARD_COLUMNS),
++      }
++      if (isFree(placed, candidate)) slot = candidate
++    }
++    if (!slot) return null
++    placed.push(slot)
++  }
++  return placed
++}
++
+ export function resizeTile(
+   tiles: DashboardTileLayout[],
+   id: DashboardTileId,
+diff --git a/src/renderer/routes/dashboard/tiles/active-tile.tsx b/src/renderer/routes/dashboard/tiles/active-tile.tsx
+index 47532de..7227ccc 100644
+--- a/src/renderer/routes/dashboard/tiles/active-tile.tsx
++++ b/src/renderer/routes/dashboard/tiles/active-tile.tsx
+@@ -136,7 +136,7 @@ export function ActiveTile({
+                 <span className="mb-1 block text-[20px] leading-none text-foreground font-semibold">
+                   {count}
+                 </span>
+-                <span className="block truncate text-[10px] uppercase leading-none">
++                <span className="-my-1 block truncate py-1 text-[10px] uppercase leading-none">
+                   {t(`panel.dashboard.active.${key}`)}
+                 </span>
+               </div>
+diff --git a/src/renderer/routes/dashboard/tiles/engine-tile.tsx b/src/renderer/routes/dashboard/tiles/engine-tile.tsx
+index 8309bed..c008b12 100644
+--- a/src/renderer/routes/dashboard/tiles/engine-tile.tsx
++++ b/src/renderer/routes/dashboard/tiles/engine-tile.tsx
+@@ -184,7 +184,7 @@ function Sub({
+           : 'border-s px-3 first:border-s-0 first:ps-0 last:pe-0'
+       )}
+     >
+-      <span className="text-[11px] leading-none block truncate uppercase">
++      <span className="-my-1 block truncate py-1 text-[11px] uppercase leading-none">
+         {label}
+       </span>
+       <span
 diff --git a/src/renderer/routes/dashboard/tiles/nat-tile.tsx b/src/renderer/routes/dashboard/tiles/nat-tile.tsx
 index f5ceffa..09a17e6 100644
 --- a/src/renderer/routes/dashboard/tiles/nat-tile.tsx
@@ -994,7 +1605,7 @@ index 678ff60..87b518d 100644
    return {
      gridTemplateColumns: `${TASK_SELECTION_WIDTH}px ${columns
 diff --git a/src/renderer/routes/downloads/downloads-more-menu.tsx b/src/renderer/routes/downloads/downloads-more-menu.tsx
-index da439c7..a236053 100644
+index da439c7..36e4393 100644
 --- a/src/renderer/routes/downloads/downloads-more-menu.tsx
 +++ b/src/renderer/routes/downloads/downloads-more-menu.tsx
 @@ -19,13 +19,15 @@ import {
@@ -1023,6 +1634,15 @@ index da439c7..a236053 100644
  
    useEffect(() => {
      setNow(Date.now())
+@@ -136,7 +138,7 @@ export function DownloadsMoreMenu() {
+         data-slot="downloads-more"
+         data-active={active}
+         className={cn(
+-          'app-no-drag relative flex size-5 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted/50 text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground data-popup-open:bg-accent focus-visible:ring-2 focus-visible:ring-ring',
++          'app-no-drag relative flex size-5 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted/50 text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground data-popup-open:bg-accent focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:after:absolute pointer-coarse:after:-inset-2.5',
+           active && 'border-primary/30 bg-primary/10 text-primary'
+         )}
+       >
 diff --git a/src/renderer/routes/downloads/downloads-page.tsx b/src/renderer/routes/downloads/downloads-page.tsx
 index 75b65b2..49ecf18 100644
 --- a/src/renderer/routes/downloads/downloads-page.tsx
@@ -1072,6 +1692,87 @@ index 75b65b2..49ecf18 100644
      maxHeight: inspectorMaxHeight,
      snap: inspectorSnap,
      open: inspectorOpen,
+diff --git a/src/renderer/routes/downloads/downloads-toolbar.tsx b/src/renderer/routes/downloads/downloads-toolbar.tsx
+index 0298c97..4a6c2ad 100644
+--- a/src/renderer/routes/downloads/downloads-toolbar.tsx
++++ b/src/renderer/routes/downloads/downloads-toolbar.tsx
+@@ -1,4 +1,7 @@
+-import { useCompactHeader } from '@renderer/components/desktop-kit/hooks/use-compact-header'
++import {
++  useCompactHeader,
++  useToolbarButtonSize,
++} from '@renderer/components/desktop-kit/hooks/use-compact-header'
+ import type { SelectionStore } from '@renderer/components/desktop-kit/selection/types'
+ import { Toolbar } from '@renderer/components/desktop-kit/toolbar/toolbar'
+ import { ToolbarGroup } from '@renderer/components/desktop-kit/toolbar/toolbar-group'
+@@ -13,9 +16,9 @@ import { InspectorToggle, ListViewMenu } from './list-view-menu'
+ import { TaskActionsMenu } from './task-actions-menu'
+ import { useTaskInspectorState } from './use-task-inspector-state'
+ 
+-// Match the 30px / 24px targets, 4px gaps and capsule padding in both densities.
+-const actionWidth = (count: number, compact: boolean) =>
+-  count * (compact ? 24 : 30) + (count - 1) * 4 + 6
++// Match the button size, 4px gaps and capsule padding.
++const actionWidth = (count: number, buttonSize: number) =>
++  count * buttonSize + (count - 1) * 4 + 6
+ const SEARCH_WIDTH = 230
+ const GROUP_GAP = 8
+ 
+@@ -23,15 +26,16 @@ export function toolbarActionCount(
+   width: number,
+   expanded: boolean,
+   previous = 3,
+-  compact = false
++  compact = false,
++  buttonSize = compact ? 24 : 30
+ ): number {
+-  const searchWidth = expanded ? SEARCH_WIDTH : actionWidth(1, compact)
++  const searchWidth = expanded ? SEARCH_WIDTH : actionWidth(1, buttonSize)
+   for (const count of [3, 2]) {
+     // Reserve 8px before restoring an item so resizing near a threshold is stable.
+     const reserve = count > previous ? 8 : 0
+     if (
+       width >=
+-      actionWidth(count, compact) + GROUP_GAP + searchWidth + reserve
++      actionWidth(count, buttonSize) + GROUP_GAP + searchWidth + reserve
+     )
+       return count
+   }
+@@ -49,6 +53,7 @@ export function DownloadsToolbar({
+   onHideInspector: () => void
+ }) {
+   const compact = useCompactHeader()
++  const buttonSize = useToolbarButtonSize()
+   const { t } = useTranslation()
+   const inspector = useTaskInspectorState(selection, tasks)
+   const rootRef = useRef<HTMLDivElement>(null)
+@@ -81,7 +86,7 @@ export function DownloadsToolbar({
+     // Keep an open menu anchored until it closes. The field can shrink while
+     // a user resizes the window with that menu open.
+     if (viewMenuOpen) return
+-    const next = toolbarActionCount(width, expanded, count, compact)
++    const next = toolbarActionCount(width, expanded, count, compact, buttonSize)
+     if (next === count) return
+     const focused = document.activeElement
+     if (
+@@ -91,7 +96,7 @@ export function DownloadsToolbar({
+       moreRef.current?.focus({ preventScroll: true })
+     }
+     setCount(next)
+-  }, [width, expanded, count, compact, viewMenuOpen])
++  }, [width, expanded, count, compact, buttonSize, viewMenuOpen])
+ 
+   return (
+     <Toolbar
+@@ -129,7 +134,7 @@ export function DownloadsToolbar({
+           80,
+           Math.min(
+             SEARCH_WIDTH,
+-            width - actionWidth(count, compact) - GROUP_GAP
++            width - actionWidth(count, buttonSize) - GROUP_GAP
+           )
+         )}
+       />
 diff --git a/src/renderer/routes/downloads/inspector-inset.ts b/src/renderer/routes/downloads/inspector-inset.ts
 index 6b820a2..257becd 100644
 --- a/src/renderer/routes/downloads/inspector-inset.ts
@@ -1972,6 +2673,61 @@ index 32aa898..a35b467 100644
          // biome-ignore lint/a11y/useSemanticElements: Grid cells belong to virtual rows rather than a native table.
          <div
            key={column.id}
+diff --git a/src/renderer/routes/plugins/components/overview-section.tsx b/src/renderer/routes/plugins/components/overview-section.tsx
+index 884904d..dab5bc0 100644
+--- a/src/renderer/routes/plugins/components/overview-section.tsx
++++ b/src/renderer/routes/plugins/components/overview-section.tsx
+@@ -41,7 +41,7 @@ export function OverviewSection({ plugin, manifest, onJumpToLogs }: Props) {
+   return (
+     <div className="w-full space-y-4">
+       <div className="rounded-lg border bg-card p-4 shadow-none space-y-2">
+-        <div className="flex items-start justify-between gap-3">
++        <div className="flex items-start justify-between gap-3 max-md:flex-col">
+           <div className="grid min-w-0 grid-cols-[54px_minmax(0,1fr)] items-start gap-3">
+             <PluginAvatar plugin={manifest} size={54} />
+             <div>
+@@ -81,7 +81,7 @@ export function OverviewSection({ plugin, manifest, onJumpToLogs }: Props) {
+             </a>
+           </div>
+         )}
+-        <p className="text-sm leading-none text-muted-foreground">
++        <p className="text-sm leading-normal text-muted-foreground">
+           {audience.plain}
+         </p>
+         <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+diff --git a/src/renderer/routes/plugins/components/plugin-card.tsx b/src/renderer/routes/plugins/components/plugin-card.tsx
+index c91e46b..6afacc4 100644
+--- a/src/renderer/routes/plugins/components/plugin-card.tsx
++++ b/src/renderer/routes/plugins/components/plugin-card.tsx
+@@ -81,8 +81,10 @@ export function PluginCard({ plugin, hasSchema }: Props) {
+       <div className="grid grid-cols-[40px_1fr_auto] items-start gap-3">
+         <PluginAvatar plugin={plugin} size={40} />
+         <div className="min-w-0">
+-          <h3 className="flex items-center gap-2 truncate text-sm font-medium leading-5">
+-            {plugin.name}
++          <h3 className="flex items-center gap-2 text-sm font-medium leading-5">
++            <span dir="auto" className="min-w-0 truncate">
++              {plugin.name}
++            </span>
+             <PluginStatusDot
+               status={plugin.status}
+               enabled={plugin.enabled && !plugin.security}
+diff --git a/src/renderer/routes/plugins/components/registry-plugin-card.tsx b/src/renderer/routes/plugins/components/registry-plugin-card.tsx
+index 73bd520..8823996 100644
+--- a/src/renderer/routes/plugins/components/registry-plugin-card.tsx
++++ b/src/renderer/routes/plugins/components/registry-plugin-card.tsx
+@@ -38,7 +38,10 @@ export function RegistryPluginCard({ entry }: Props) {
+         <PluginAvatar plugin={{ id: entry.id, name, icon: entry.icon }} />
+         <div className="min-w-0 flex-1">
+           <div className="flex items-center gap-2">
+-            <h3 className="truncate text-sm font-semibold tracking-tight">
++            <h3
++              dir="auto"
++              className="truncate text-sm font-semibold tracking-tight"
++            >
+               {name}
+             </h3>
+             {entry.featured && (
 diff --git a/src/renderer/routes/plugins/plugin-detail-page.tsx b/src/renderer/routes/plugins/plugin-detail-page.tsx
 index a5de731..baeb24b 100644
 --- a/src/renderer/routes/plugins/plugin-detail-page.tsx
@@ -2021,6 +2777,52 @@ index a5de731..baeb24b 100644
                  listEntry.source?.type === 'builtin-update' && (
                    <Tooltip>
                      <TooltipTrigger
+diff --git a/src/renderer/routes/settings/cards/compact-limit-input.tsx b/src/renderer/routes/settings/cards/compact-limit-input.tsx
+index fe04bbf..0f22987 100644
+--- a/src/renderer/routes/settings/cards/compact-limit-input.tsx
++++ b/src/renderer/routes/settings/cards/compact-limit-input.tsx
+@@ -182,7 +182,7 @@ export const CompactLimitInput = forwardRef<
+             <SelectTrigger
+               size="sm"
+               aria-label={unitLabel}
+-              className="h-7 w-13 shrink-0 justify-end gap-0.5 border-0 px-0.5 text-[11px] shadow-none [&_svg]:size-3"
++              className="h-7 w-auto min-w-13 shrink-0 justify-end gap-0.5 border-0 px-0.5 text-[11px] shadow-none [&_svg]:size-3"
+             >
+               <SelectValue />
+             </SelectTrigger>
+diff --git a/src/renderer/routes/settings/cards/engine-tuning-section.tsx b/src/renderer/routes/settings/cards/engine-tuning-section.tsx
+index 86460ab..271cae3 100644
+--- a/src/renderer/routes/settings/cards/engine-tuning-section.tsx
++++ b/src/renderer/routes/settings/cards/engine-tuning-section.tsx
+@@ -1,6 +1,9 @@
+ import { PresetChips } from '@renderer/components/settings-kit/preset-chips'
+ import { SettingsSelectField } from '@renderer/components/settings-kit/settings-fields'
+-import { SettingsFormRow } from '@renderer/components/settings-kit/settings-form-row'
++import {
++  SettingsFormRow,
++  settingsRowClassName,
++} from '@renderer/components/settings-kit/settings-form-row'
+ import { SettingsSelectTrigger } from '@renderer/components/settings-kit/settings-select-trigger'
+ import {
+   FormControl,
+@@ -210,7 +213,7 @@ export function UserAgentSection({
+       name="engine.userAgent"
+       render={({ field }) => (
+         <FormItem className="space-y-2">
+-          <div className="flex items-start justify-between gap-4">
++          <div className={settingsRowClassName}>
+             <div className="space-y-1">
+               <FormLabel>
+                 {t('settings.downloads.reliability.userAgent')}
+@@ -220,7 +223,7 @@ export function UserAgentSection({
+               </FormDescription>
+             </div>
+             <FormControl>
+-              <Input {...field} className="w-64 h-8" />
++              <Input {...field} dir="ltr" className="w-64 h-8" />
+             </FormControl>
+           </div>
+           <FormMessage className="text-xs" />
 diff --git a/src/renderer/routes/settings/cards/general-dialog.tsx b/src/renderer/routes/settings/cards/general-dialog.tsx
 index 4c31f0e..5d58f59 100644
 --- a/src/renderer/routes/settings/cards/general-dialog.tsx
@@ -2072,6 +2874,37 @@ index 4c31f0e..5d58f59 100644
        <SettingsSelectField
          control={form.control}
          name="notificationBadgeStyle"
+diff --git a/src/renderer/routes/settings/cards/integration/cli-tool-section.tsx b/src/renderer/routes/settings/cards/integration/cli-tool-section.tsx
+index 3b2186a..b1de68f 100644
+--- a/src/renderer/routes/settings/cards/integration/cli-tool-section.tsx
++++ b/src/renderer/routes/settings/cards/integration/cli-tool-section.tsx
+@@ -180,7 +180,7 @@ export function CliToolSection() {
+   return (
+     <Card className="gap-3 py-4 shadow-none">
+       <CardHeader className="gap-1 px-4">
+-        <div className="flex min-w-0 items-center gap-2">
++        <div className="flex min-w-0 items-center gap-2 max-md:flex-wrap">
+           <CardTitle>{t('settings.integration.cli.tool.title')}</CardTitle>
+           <span className="shrink-0" role="status" aria-live="polite">
+             <Badge variant={badgeVariant(status.phase)}>
+@@ -222,7 +222,7 @@ export function CliToolSection() {
+ 
+       <CardContent className="flex flex-col gap-3 px-4">
+         <ButtonGroup className="w-full">
+-          <ButtonGroup className="min-w-0 flex-1">
++          <ButtonGroup dir="ltr" className="min-w-0 flex-1">
+             <Select
+               items={managerItems}
+               value={selectedManager}
+@@ -233,7 +233,7 @@ export function CliToolSection() {
+             >
+               <SelectTrigger
+                 size="sm"
+-                className="w-32 font-mono"
++                className="w-32 font-mono max-md:w-24"
+                 aria-label={t('settings.integration.cli.tool.managerLabel')}
+               >
+                 <SelectValue />
 diff --git a/src/renderer/routes/settings/cards/integration/integration-dialog.tsx b/src/renderer/routes/settings/cards/integration/integration-dialog.tsx
 index e5ebbbc..8f7d0b2 100644
 --- a/src/renderer/routes/settings/cards/integration/integration-dialog.tsx
@@ -2097,6 +2930,136 @@ index e5ebbbc..8f7d0b2 100644
                      <MediaToolsSection />
                    </section>
                  </fieldset>
+diff --git a/src/renderer/routes/settings/cards/integration/media-tools-section.tsx b/src/renderer/routes/settings/cards/integration/media-tools-section.tsx
+index 5ff14bf..31ad1e4 100644
+--- a/src/renderer/routes/settings/cards/integration/media-tools-section.tsx
++++ b/src/renderer/routes/settings/cards/integration/media-tools-section.tsx
+@@ -260,7 +260,7 @@ export function MediaToolsSection() {
+             {canInstall ? (
+               <Button
+                 type="button"
+-                size="icon-xs"
++                size="icon-sm"
+                 variant="ghost"
+                 disabled={installing}
+                 aria-label={t('settings.integration.media.download.action', {
+@@ -274,7 +274,7 @@ export function MediaToolsSection() {
+                 onClick={() => setInstallPrompt(!installPrompt)}
+               >
+                 <InstallIcon
+-                  className="size-3.5 text-muted-foreground"
++                  className="size-4 text-muted-foreground"
+                   aria-hidden
+                 />
+               </Button>
+@@ -298,11 +298,11 @@ export function MediaToolsSection() {
+                   />
+                 }
+                 nativeButton={false}
+-                size="icon-xs"
++                size="icon-sm"
+                 variant="ghost"
+               >
+                 <InstallIcon
+-                  className="size-3.5 text-muted-foreground"
++                  className="size-4 text-muted-foreground"
+                   aria-hidden
+                 />
+               </Button>
+@@ -433,7 +433,7 @@ export function MediaToolsSection() {
+               </p>
+             )}
+             <div className="overflow-hidden rounded-md border border-border bg-background/70 text-xs mb-1">
+-              <div className="grid grid-cols-[9rem_minmax(0,1fr)_5rem] gap-3 border-b border-border px-3 py-2 font-medium text-muted-foreground">
++              <div className="grid grid-cols-[9rem_minmax(0,1fr)_5rem] gap-3 border-b border-border px-3 py-2 font-medium text-muted-foreground max-md:hidden">
+                 <span>{t('settings.integration.media.detection.source')}</span>
+                 <span>
+                   {t('settings.integration.media.detection.location')}
+@@ -446,7 +446,7 @@ export function MediaToolsSection() {
+                 <div
+                   key={c.kind}
+                   data-testid={`candidate-row-${c.kind}`}
+-                  className="grid min-h-11 grid-cols-[9rem_minmax(0,1fr)_5rem] items-center gap-3 border-b border-border px-3 py-2 last:border-b-0"
++                  className="grid min-h-11 grid-cols-[9rem_minmax(0,1fr)_5rem] items-center gap-3 border-b border-border px-3 py-2 last:border-b-0 max-md:grid-cols-[1fr_auto] max-md:gap-y-1 max-md:[&>:nth-child(2)]:order-last max-md:[&>:nth-child(2)]:col-span-full"
+                 >
+                   <span className="min-w-0 break-all font-medium text-foreground">
+                     {t(`settings.integration.media.candidateKind.${c.kind}`)}
+diff --git a/src/renderer/routes/settings/cards/integration/trusted-extensions-section.tsx b/src/renderer/routes/settings/cards/integration/trusted-extensions-section.tsx
+index c18a2d6..7a9d321 100644
+--- a/src/renderer/routes/settings/cards/integration/trusted-extensions-section.tsx
++++ b/src/renderer/routes/settings/cards/integration/trusted-extensions-section.tsx
+@@ -173,7 +173,7 @@ export function TrustedExtensionsSection({ disabled }: { disabled: boolean }) {
+           </p>
+ 
+           <div className="overflow-hidden rounded border border-border text-xs">
+-            <div className="grid grid-cols-[minmax(0,1fr)_8rem_6rem_2rem] gap-2 border-b border-border bg-muted/30 px-3 py-1.5 text-[11px] uppercase tracking-wide text-muted-foreground">
++            <div className="grid grid-cols-[minmax(0,1fr)_8rem_6rem_2rem] gap-2 border-b border-border bg-muted/30 px-3 py-1.5 text-[11px] uppercase tracking-wide text-muted-foreground max-md:hidden">
+               <span>{t('settings.integration.browser.headerId')}</span>
+               <span>{t('settings.integration.browser.headerBrowser')}</span>
+               <span>{t('settings.integration.browser.headerSource')}</span>
+@@ -187,9 +187,9 @@ export function TrustedExtensionsSection({ disabled }: { disabled: boolean }) {
+               sorted.map((it) => (
+                 <div
+                   key={`${it.browser}:${it.id}`}
+-                  className="grid grid-cols-[minmax(0,1fr)_8rem_6rem_2rem] items-center gap-2 border-b border-border px-3 py-2 last:border-b-0"
++                  className="grid grid-cols-[minmax(0,1fr)_8rem_6rem_2rem] items-center gap-2 border-b border-border px-3 py-2 last:border-b-0 max-md:grid-cols-[1fr_auto_1.5rem]"
+                 >
+-                  <div className="min-w-0">
++                  <div className="min-w-0 max-md:col-span-full">
+                     <ExtensionId id={it.id} browser={it.browser} />
+                     {it.label && (
+                       <div className="truncate text-muted-foreground">
+@@ -228,12 +228,13 @@ export function TrustedExtensionsSection({ disabled }: { disabled: boolean }) {
+           </div>
+ 
+           <div className="space-y-1">
+-            <div className="grid grid-cols-[minmax(0,1fr)_8.5rem_8rem_4rem] items-start gap-2">
++            <div className="grid grid-cols-[minmax(0,1fr)_8.5rem_8rem_4rem] items-start gap-2 max-md:grid-cols-2">
+               <Input
++                dir="ltr"
+                 value={newId}
+                 onChange={(e) => setNewId(e.target.value)}
+                 placeholder={idPlaceholder}
+-                className="h-8 font-mono text-xs"
++                className="h-8 font-mono text-xs max-md:col-span-full"
+                 aria-label={t(
+                   'settings.integration.browser.addTrusted.idPlaceholder'
+                 )}
+diff --git a/src/renderer/routes/settings/cards/integration/ytdlp-tool-header.tsx b/src/renderer/routes/settings/cards/integration/ytdlp-tool-header.tsx
+index fc2231b..9421674 100644
+--- a/src/renderer/routes/settings/cards/integration/ytdlp-tool-header.tsx
++++ b/src/renderer/routes/settings/cards/integration/ytdlp-tool-header.tsx
+@@ -171,18 +171,18 @@ export function YtdlpToolHeader({
+                 />
+               }
+               nativeButton={false}
+-              size="icon-xs"
++              size="icon-sm"
+               variant="ghost"
+             >
+               <InstallIcon
+                 aria-hidden
+-                className="size-3.5 text-muted-foreground"
++                className="size-4 text-muted-foreground"
+               />
+             </Button>
+           ) : (
+             <Button
+               type="button"
+-              size="icon-xs"
++              size="icon-sm"
+               variant="ghost"
+               aria-label={installLabel}
+               title={installLabel}
+@@ -193,7 +193,7 @@ export function YtdlpToolHeader({
+             >
+               <InstallIcon
+                 aria-hidden
+-                className="size-3.5 text-muted-foreground"
++                className="size-4 text-muted-foreground"
+               />
+             </Button>
+           )}
 diff --git a/src/renderer/routes/settings/cards/integration/ytdlp-tools-section.tsx b/src/renderer/routes/settings/cards/integration/ytdlp-tools-section.tsx
 index b5e3b07..5bc39de 100644
 --- a/src/renderer/routes/settings/cards/integration/ytdlp-tools-section.tsx
@@ -2267,6 +3230,203 @@ index 41284af..0aac688 100644
          <>
            <h3 className="text-sm font-semibold text-foreground">
              {t('settings.network.nat.title')}
+diff --git a/src/renderer/routes/settings/cards/performance-section.tsx b/src/renderer/routes/settings/cards/performance-section.tsx
+index a40fa29..d362a8b 100644
+--- a/src/renderer/routes/settings/cards/performance-section.tsx
++++ b/src/renderer/routes/settings/cards/performance-section.tsx
+@@ -185,10 +185,10 @@ export function PerformanceSection({
+               </div>
+               {performanceMetrics && (
+                 <div className="mt-2">
+-                  <div className="grid grid-cols-4 overflow-hidden rounded-md border border-border bg-background/70">
++                  <div className="grid grid-cols-4 overflow-hidden rounded-md border border-border bg-background/70 max-sm:grid-cols-2">
+                     {performanceMetrics.map(({ icon: Icon, label, value }) => (
+                       <div
+-                        className="flex min-w-0 items-center gap-2 px-2.5 py-2 [&:not(:first-child)]:border-s [&:not(:first-child)]:border-border"
++                        className="flex min-w-0 items-center gap-2 px-2.5 py-2 [&:not(:first-child)]:border-s [&:not(:first-child)]:border-border max-sm:[&:nth-child(3)]:border-s-0 max-sm:[&:nth-child(n+3)]:border-t"
+                         key={label}
+                       >
+                         <Icon
+diff --git a/src/renderer/routes/settings/cards/proxy-section.tsx b/src/renderer/routes/settings/cards/proxy-section.tsx
+index c67e8cb..63e1280 100644
+--- a/src/renderer/routes/settings/cards/proxy-section.tsx
++++ b/src/renderer/routes/settings/cards/proxy-section.tsx
+@@ -199,12 +199,12 @@ export function ProxySection({ form }: { form: UseFormReturn<NetworkFields> }) {
+             <p className="text-sm font-medium">
+               {t('settings.network.proxy.server')}
+             </p>
+-            <div className="flex items-start gap-2">
++            <div dir="ltr" className="flex items-start gap-2 max-md:flex-wrap">
+               <FormField
+                 control={form.control}
+                 name="proxy.host"
+                 render={({ field }) => (
+-                  <FormItem className="flex-1 space-y-0">
++                  <FormItem className="flex-1 space-y-0 max-md:basis-full">
+                     <InputGroup className="h-8">
+                       <InputGroupAddon align="inline-start">
+                         <FormField
+@@ -469,6 +469,7 @@ export function ProxySection({ form }: { form: UseFormReturn<NetworkFields> }) {
+                     ref={field.ref}
+                     name={field.name}
+                     onBlur={field.onBlur}
++                    dir="ltr"
+                     className="min-h-20 text-xs"
+                     placeholder={t('settings.network.proxy.bypassPlaceholder')}
+                     value={(field.value ?? []).join('\n')}
+diff --git a/src/renderer/routes/trackers/components/blacklist-tracker-panel.tsx b/src/renderer/routes/trackers/components/blacklist-tracker-panel.tsx
+index 2bbe7a5..5337ab8 100644
+--- a/src/renderer/routes/trackers/components/blacklist-tracker-panel.tsx
++++ b/src/renderer/routes/trackers/components/blacklist-tracker-panel.tsx
+@@ -104,7 +104,7 @@ export function BlacklistTrackerPanel({
+             className="overscroll-contain"
+           >
+             <ScrollAreaContent style={{ minWidth: '100%' }}>
+-              <div className="sticky top-0 z-10 grid grid-cols-[1fr_140px] items-center gap-4 border-b border-border bg-background px-3 py-2 text-[11px] uppercase text-muted-foreground">
++              <div className="sticky top-0 z-10 grid grid-cols-[1fr_140px] items-center gap-4 border-b border-border bg-background px-3 py-2 text-[11px] uppercase text-muted-foreground max-md:hidden">
+                 <div>{t('trackers.blacklist.column.url')}</div>
+                 <div>{t('trackers.blacklist.column.source')}</div>
+               </div>
+@@ -116,13 +116,18 @@ export function BlacklistTrackerPanel({
+                 visibleRows.map((row) => (
+                   <div
+                     key={row.url}
+-                    className="grid grid-cols-[1fr_140px] items-center gap-4 border-b border-border px-3 py-2 text-sm last:border-b-0"
++                    className="grid grid-cols-[1fr_140px] items-center gap-4 border-b border-border px-3 py-2 text-sm last:border-b-0 max-md:grid-cols-1 max-md:gap-1"
+                   >
+-                    <span className="truncate text-xs" title={row.url}>
++                    <span
++                      dir="ltr"
++                      className="truncate text-xs max-md:whitespace-normal max-md:break-all rtl:text-end"
++                      title={row.url}
++                    >
+                       {row.url}
+                     </span>
+                     <span
+-                      className="truncate text-xs text-muted-foreground"
++                      dir="ltr"
++                      className="truncate text-xs text-muted-foreground rtl:text-end"
+                       title={row.sourceLabels}
+                     >
+                       {row.sourceLabels || '—'}
+diff --git a/src/renderer/routes/trackers/components/effective-tracker-panel.tsx b/src/renderer/routes/trackers/components/effective-tracker-panel.tsx
+index 822717c..d82befa 100644
+--- a/src/renderer/routes/trackers/components/effective-tracker-panel.tsx
++++ b/src/renderer/routes/trackers/components/effective-tracker-panel.tsx
+@@ -133,7 +133,7 @@ export function EffectiveTrackerPanel({
+             className="overscroll-contain"
+           >
+             <ScrollAreaContent style={{ minWidth: '100%' }}>
+-              <div className="sticky top-0 z-10 grid grid-cols-[1fr_80px_140px_140px] items-center gap-4 border-b border-border bg-background px-3 py-2 text-[11px] uppercase text-muted-foreground">
++              <div className="sticky top-0 z-10 grid grid-cols-[1fr_80px_140px_140px] items-center gap-4 border-b border-border bg-background px-3 py-2 text-[11px] uppercase text-muted-foreground max-md:hidden">
+                 <div>{t('trackers.effective.column.url')}</div>
+                 <div className="text-end">
+                   {t('trackers.effective.column.health')}
+@@ -151,22 +151,27 @@ export function EffectiveTrackerPanel({
+                 visibleRows.map((row) => (
+                   <div
+                     key={row.url}
+-                    className="grid grid-cols-[1fr_80px_140px_140px] items-center gap-4 border-b border-border px-3 py-2 text-sm last:border-b-0"
++                    className="grid grid-cols-[1fr_80px_140px_140px] items-center gap-4 border-b border-border px-3 py-2 text-sm last:border-b-0 max-md:grid-cols-[auto_1fr] max-md:gap-x-3 max-md:gap-y-1"
+                   >
+-                    <span className="truncate text-xs" title={row.url}>
++                    <span
++                      dir="ltr"
++                      className="truncate text-xs max-md:col-span-full max-md:whitespace-normal max-md:break-all rtl:text-end"
++                      title={row.url}
++                    >
+                       {row.url}
+                     </span>
+-                    <span className="flex items-center justify-end gap-1.5">
++                    <span className="flex items-center justify-end gap-1.5 max-md:justify-start">
+                       <span className="text-xs text-end">
+                         {row.responseTimeMs ? `${row.responseTimeMs} ms` : '—'}
+                       </span>
+                       <HealthDot status={row.health} />
+                     </span>
+-                    <span className="text-xs text-end text-muted-foreground">
++                    <span className="text-xs text-end text-muted-foreground max-md:text-start">
+                       {row.lastProbedAt ?? '—'}
+                     </span>
+                     <span
+-                      className="truncate text-xs text-muted-foreground"
++                      dir="ltr"
++                      className="truncate text-xs text-muted-foreground max-md:col-span-full rtl:text-end"
+                       title={row.sourceLabels}
+                     >
+                       {row.sourceLabels || '—'}
+diff --git a/src/renderer/routes/trackers/components/tracker-sync-details.tsx b/src/renderer/routes/trackers/components/tracker-sync-details.tsx
+index 13986fe..7dbf709 100644
+--- a/src/renderer/routes/trackers/components/tracker-sync-details.tsx
++++ b/src/renderer/routes/trackers/components/tracker-sync-details.tsx
+@@ -152,7 +152,7 @@ export function TrackerSyncDetails({
+             defaultValue="sources"
+             className="flex min-h-0 flex-1 flex-col px-6"
+           >
+-            <TabsList className="shrink-0 bg-tab-background">
++            <TabsList className="shrink-0 bg-tab-background max-md:w-full max-md:justify-start max-md:overflow-x-auto">
+               <TabsTrigger value="sources">
+                 {t('trackers.sync.details.sources')}
+               </TabsTrigger>
+@@ -198,8 +198,11 @@ export function TrackerSyncDetails({
+                           key={source.id}
+                           className="space-y-1.5 px-3 py-3 text-xs"
+                         >
+-                          <div className="flex items-start justify-between gap-4">
+-                            <span className="min-w-0 truncate font-medium">
++                          <div className="flex items-start justify-between gap-x-4 gap-y-1 max-md:flex-wrap">
++                            <span
++                              dir="auto"
++                              className="min-w-0 truncate font-medium"
++                            >
+                               {source.label}
+                             </span>
+                             <span className="shrink-0 text-muted-foreground">
+@@ -257,8 +260,10 @@ export function TrackerSyncDetails({
+                           key={row.url}
+                           className="space-y-1 px-3 py-2 text-xs"
+                         >
+-                          <div className="flex items-start justify-between gap-3">
+-                            <span className="min-w-0 break-all">{row.url}</span>
++                          <div className="flex items-start justify-between gap-x-3 gap-y-1 max-md:flex-wrap">
++                            <span dir="ltr" className="min-w-0 break-all">
++                              {row.url}
++                            </span>
+                             <span className="shrink-0 text-muted-foreground">
+                               {t(`trackers.sync.details.reason.${row.reason}`)}
+                             </span>
+diff --git a/src/renderer/styles/globals.css b/src/renderer/styles/globals.css
+index 3e7c1b1..dc727a3 100644
+--- a/src/renderer/styles/globals.css
++++ b/src/renderer/styles/globals.css
+@@ -372,6 +372,27 @@
+   .platform-darwin.window-onboarding body {
+     background: transparent;
+   }
++
++  /* A finger needs more room than a mouse pointer: small controls also react to
++     a tap just outside of their edges. In the base layer, so that classes such
++     as "absolute" still win. */
++  @media (pointer: coarse) {
++    [data-size^="icon"],
++    [data-slot="dialog-close"],
++    [role="switch"],
++    [role="checkbox"] {
++      position: relative;
++      &::after {
++        content: "";
++        position: absolute;
++        inset: -6px;
++      }
++    }
++    [role="switch"]::after,
++    [role="checkbox"]::after {
++      inset: -11px;
++    }
++  }
+ }
+ 
+ [data-slot="onboarding-surface"] {
 diff --git a/src/server/bridge/remote-extension-host-policy.ts b/src/server/bridge/remote-extension-host-policy.ts
 index 949d2d9..64d2686 100644
 --- a/src/server/bridge/remote-extension-host-policy.ts
@@ -2537,6 +3697,57 @@ index 929f51b..9bf3e7f 100644
  export interface SpeedPoint {
    /** Unix milliseconds. */
    t: number
+diff --git a/tests/scripts/vite-app-locales.test.ts b/tests/scripts/vite-app-locales.test.ts
+index baec28a..6de3d24 100644
+--- a/tests/scripts/vite-app-locales.test.ts
++++ b/tests/scripts/vite-app-locales.test.ts
+@@ -62,7 +62,7 @@ describe('desktop main locale projection', () => {
+   })
+ 
+   it.each(['renderer', 'renderer.web'] as const)(
+-    'keeps the full creator UI and ships only applicable media settings to %s',
++    'keeps the full creator UI and ships the applicable media settings to %s',
+     (host) => {
+       const renderer = appLocaleProjection(root, host)
+         .transform as typeof transform
+@@ -71,13 +71,9 @@ describe('desktop main locale projection', () => {
+       const projected = JSON.parse(renderer(source, file)!.code)
+       const original = JSON.parse(source)
+       delete original.operatorAdmin
+-      delete original.settings.integration.media[
+-        host === 'renderer' ? 'restartHint' : 'desktopSavedHint'
+-      ]
+-      delete original.mediaPicker[
+-        host === 'renderer' ? 'installServerTool' : 'installTool'
+-      ]
+       if (host === 'renderer') {
++        delete original.settings.integration.media.restartHint
++        delete original.mediaPicker.installServerTool
+         delete original.settings.integration.fnos
+         delete original.settings.integration.media.pipelineUnavailable
+         delete original.errors.task.create.mediaExtractionDisabled
+@@ -89,18 +85,9 @@ describe('desktop main locale projection', () => {
+       expect(original.task.add.parseAsVideoDesc).toBeTruthy()
+       if (host === 'renderer.web') {
+         expect(projected.settings.integration.fnos.setup).toBeTruthy()
+-        const controls = original.settings.integration.media.ytdlp
+-        for (const key of [
+-          'description',
+-          'refresh',
+-          'pendingPath',
+-          'binaryPath',
+-          'binaryPathDesc',
+-          'binaryPathPlaceholder',
+-          'manual',
+-          'pythonUnavailable',
+-        ])
+-          delete controls[key]
++        expect(
++          projected.settings.integration.media.ytdlp.binaryPath
++        ).toBeTruthy()
+       }
+       expect(projected).toEqual(original)
+       expect(projected.createTorrent.seedAfter).toBeTruthy()
 diff --git a/vite.server.config.ts b/vite.server.config.ts
 index 42aa400..bbfb2b5 100644
 --- a/vite.server.config.ts

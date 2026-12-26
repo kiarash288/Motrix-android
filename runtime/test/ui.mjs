@@ -171,6 +171,60 @@ await step('close after downloads, in the menu of the list', async () => {
   await item.click()
   await page.locator('[data-slot="downloads-more"][data-active="false"]').waitFor()
 })
+await step('create a torrent file', async () => {
+  await page.locator('[data-slot="motrix-menu-trigger"]').tap()
+  await page.getByRole('menuitem', { name: 'فایل' }).tap()
+  await page.getByRole('menuitem', { name: /ساخت فایل تورنت/ }).tap()
+  await dialog.getByRole('button', { name: 'انتخاب فایل' }).tap()
+  await page.getByRole('option').filter({ hasText: 'sample.bin' }).first().tap()
+  await dialog.last().getByRole('button', { name: 'انتخاب فایل' }).tap()
+  await page.getByRole('option').first().waitFor({ state: 'hidden' })
+  await dialog.getByRole('button', { name: 'ساخت', exact: true }).tap()
+  await dialog.getByRole('button', { name: /ذخیره/ }).tap()
+  await page.waitForFunction(() => window.calls.some((c) => c[0] === 'saveFile'))
+  await shot('create-torrent')
+  const [, name, base64] = (await calls('saveFile')).at(-1)
+  expect(name === 'sample.bin.torrent' && /4:name10:sample\.bin/.test(Buffer.from(base64, 'base64').toString('latin1')), name)
+  await back()
+  await dialog.waitFor({ state: 'hidden' })
+})
+await step('arrange the dashboard, and back leaves it as it was', async () => {
+  await send('navigate', { path: '/' })
+  const order = () => page.evaluate(() => [...document.querySelectorAll('[data-dashboard-tile-id]')].map((e) => e.dataset.dashboardTileId).join(' '))
+  await page.getByRole('button', { name: 'پیکربندی' }).tap()
+  const before = await order()
+  await page.getByRole('button', { name: 'پایین بردن کاشی' }).first().tap()
+  await page.waitForFunction((b) => [...document.querySelectorAll('[data-dashboard-tile-id]')].map((e) => e.dataset.dashboardTileId).join(' ') !== b, before)
+  await shot('dashboard-edit')
+  expect(await back(), 'not handled')
+  await page.getByRole('button', { name: 'پیکربندی' }).waitFor()
+  expect((await order()) === before, `${before} became ${await order()}`)
+})
+await step('every page fits a narrow phone and has its texts', async () => {
+  const cards = ['general', 'appearance', 'downloads', 'bittorrent', 'integration', 'network', 'advanced', 'about']
+  const wrong = []
+  await page.setViewportSize({ width: 360, height: 2000 })
+  for (const path of ['/', '/downloads/all', '/trackers', '/plugins', '/notifications', '/plugins/diagnostics', '/settings', ...cards.map((card) => `/settings/${card}`)]) {
+    if (await dialog.count()) { await back(); await dialog.first().waitFor({ state: 'hidden' }) }
+    await send('navigate', { path })
+    if (cards.some((card) => path.endsWith(card))) await dialog.waitFor()
+    await page.waitForTimeout(600)
+    wrong.push(...(await page.evaluate((path) => {
+      const inside = (e) => { const r = e.getBoundingClientRect(); return r.left >= -1 && r.right <= innerWidth + 1 }
+      return [...document.querySelectorAll('body *')].flatMap((e) => {
+        const own = [...e.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.data.trim())
+        const found = [e.ariaLabel, e.title, e.placeholder, ...own].filter((s) => /^[a-z][a-zA-Z]+(\.[a-zA-Z_]+){2,}$/.test(s ?? '') && !/motrix/.test(s)).map((s) => `${path}: no text for ${s}`)
+        if (e.closest('[aria-hidden=true], .sr-only, [inert]') || !e.checkVisibility() || inside(e)) return found
+        // Something else cuts it off or lets it scroll.
+        for (let p = e.parentElement; p; p = p.parentElement) if (getComputedStyle(p).overflowX !== 'visible' && inside(p)) return found
+        return [...found, `${path}: ${e.tagName} "${(e.innerText ?? '').slice(0, 30)}" is outside the screen`]
+      })
+    }, path)))
+  }
+  await back()
+  await page.setViewportSize({ width: 392, height: 800 })
+  expect(!wrong.length, wrong.slice(0, 5).join(' | '))
+})
 await step('follows the dark theme of the phone', async () => {
   await send('theme', { dark: true })
   await page.waitForFunction(() => document.documentElement.classList.contains('dark'))

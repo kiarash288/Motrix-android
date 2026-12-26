@@ -81,12 +81,13 @@ if (!existsSync(sourceStamp) || (await readFile(sourceStamp, 'utf8')) !== wanted
     if (!name.endsWith('.json')) continue
     const file = path.join(source, 'src/shared/locales', name)
     const locale = { ...JSON.parse(await readFile(file, 'utf8')), android: {} }
+    // Some names have dots in them, such as "files.selected.read".
+    const change = (level, key, text) => {
+      if (level === locale.android || typeof level[key] === 'string') return Boolean((level[key] = text))
+      return Object.keys(level).some((part) => key.startsWith(`${part}.`) && change(level[part], key.slice(part.length + 1), text))
+    }
     for (const [key, text] of Object.entries({ ...changes['en-US'], ...changes[name.slice(0, -5)] })) {
-      const parts = key.split('.')
-      const last = parts.pop()
-      const parent = parts.reduce((level, part) => level?.[part], locale)
-      if (parent !== locale.android && typeof parent?.[last] !== 'string') throw new Error(`${name} has no text ${key}`)
-      parent[last] = text
+      if (!change(locale, key, text)) throw new Error(`${name} has no text ${key}`)
     }
     await writeFile(file, `${JSON.stringify(locale, null, 2)}\n`)
   }
