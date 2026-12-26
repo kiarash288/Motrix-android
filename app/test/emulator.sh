@@ -25,7 +25,9 @@ booted() {
     sleep 2
   done
   tail -20 "$work/log"
-  timeout 20 adb logcat -d -b crash,system -t 300 || true
+  df -h "$work" | tail -1
+  timeout 20 adb logcat -d -b crash -t 150 || true
+  timeout 20 adb logcat -d -b system,main -t 50 '*:E' || true
   return 1
 }
 booted
