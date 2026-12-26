@@ -317,7 +317,6 @@ class MotrixService : Service() {
         lastStatus = SystemClock.elapsedRealtime()
         val next = statusNotification()
         if (state is State.Ready && looksNew(next)) system<NotificationManager>().notify(STATUS_ID, next)
-        MotrixTile.refresh(this)
     }
 
     /** Showing the same notification again would only cost power. */

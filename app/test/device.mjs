@@ -48,12 +48,10 @@ const shot = (name) => {
   fs.writeFileSync(path.join(shots, `${name}.png`), execFileSync('adb', ['exec-out', 'screencap', '-p'], { maxBuffer: 1 << 28, timeout: 30_000 }))
 }
 let failed = 0
-const showLogs = () => {
-  try { console.log(adb('exec-out', 'run-as', APP, 'tail', '-n', '80', 'files/server.log')) } catch {}
-  console.log(adb('logcat', '-d', '-t', '600', 'Motrix:V', 'MotrixDns:V', 'AndroidRuntime:E', 'chromium:W', 'ActivityManager:W', 'audit:W', '*:S'))
-}
+const TAGS = ['Motrix:V', 'MotrixDns:V', 'AndroidRuntime:E', 'chromium:W', 'ActivityManager:W', 'TileLifecycleManager:V', 'TileServices:V', 'audit:W', '*:S']
 const step = async (name, run) => {
   const started = Date.now()
+  const clock = shell("date '+%m-%d %H:%M:%S.000'")
   try {
     const detail = await run()
     console.log(`ok   ${name} ${detail ?? ''} [${((Date.now() - started) / 1000).toFixed(1)} s]`)
@@ -66,6 +64,8 @@ const step = async (name, run) => {
       console.log(`     on the screen: ${words(screen())}`)
       if (shots) adb('pull', '/data/local/tmp/screen.xml', path.join(shots, `failed-${name.replace(/\W+/g, '-')}.xml`))
     } catch {}
+    try { console.log(adb('logcat', '-d', '-T', clock, ...TAGS).split('\n').slice(-150).join('\n')) } catch {}
+    try { console.log(adb('exec-out', 'run-as', APP, 'tail', '-n', '40', 'files/server.log')) } catch {}
     return false
   }
 }
@@ -143,6 +143,8 @@ const webView = /Current WebView package.*?\((?:[\w.]+), ([\d.]+)\)/.exec(shell(
 const modern = Number.parseInt(webView) >= 111
 console.log(`Android ${shell('getprop ro.build.version.release')} (API ${sdk}), WebView ${webView}, ${shell('getprop ro.product.cpu.abi')}, SELinux ${shell('getenforce')}`)
 if (shell(`pm list packages ${APP}`)) throw new Error('Motrix is already installed on this device. Remove it first.')
+// Without this, Android explains how to leave a full screen app on top of whatever comes next.
+shell('settings put secure immersive_mode_confirmations confirmed')
 
 let page
 let token
@@ -231,10 +233,7 @@ const running = await step('first start', async () => {
   const filter = /Seccomp:\s*(\d)/.exec(shell(`cat /proc/$(pidof ${APP})/status`))?.[1]
   return `${filter === '0' ? 'without' : 'with'} the system call filter, ${page ? await page.run(() => `${document.documentElement.lang} ${innerWidth}x${innerHeight}`) : 'no page'}`
 })
-if (!running) {
-  showLogs()
-  process.exit(1)
-}
+if (!running) process.exit(1)
 
 await step('downloads go to the shared Download folder', async () => {
   if (page) {
@@ -447,16 +446,17 @@ await step('quit from the notification', async () => {
 await step('starts and stops with the quick settings tile', async () => {
   const tile = `${APP}/.MotrixTile`
   shell(`cmd statusbar add-tile ${tile}`)
-  await sleep(2_000)
-  shell(`cmd statusbar click-tile ${tile}`)
+  shell('cmd statusbar expand-settings')
+  // The notifications of Motrix are below the tiles.
+  const tapTile = async () => tap(await until('the tile', () =>
+    screen().filter((node) => /^Motrix(,|$)/.test(node.text || node['content-desc'])).sort((a, b) => middle(a).y - middle(b).y)[0]))
+  await tapTile()
   await until('all programs start', () => programs() >= 2, 30_000)
   await until('the engine', engineReady)
-  shell('cmd statusbar expand-settings')
-  await sleep(2_000)
   shot('tile')
-  shell('cmd statusbar collapse')
-  shell(`cmd statusbar click-tile ${tile}`)
+  await tapTile()
   await until('all programs end', () => programs() === 0, 20_000)
+  shell('cmd statusbar collapse')
   shell(`cmd statusbar remove-tile ${tile}`)
 })
 await step('starts with the phone', async () => {
@@ -481,6 +481,5 @@ const slowNames = adb('logcat', '-d', '-v', 'time', '-s', 'MotrixDns:V').split('
 if (slowNames.length) console.log(`     names: ${slowNames.length} slow answers\n${slowNames.slice(0, 20).join('\n')}`)
 const crashes = adb('logcat', '-d', '-b', 'crash').split('\n').filter((line) => line.includes(APP))
 await step('no crashes', () => expect(crashes.length === 0, crashes.join('\n')))
-if (failed) showLogs()
 server.close()
 process.exit(failed ? 1 : 0)
