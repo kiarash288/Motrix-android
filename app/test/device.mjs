@@ -305,16 +305,28 @@ await step('phone settings', async () => {
     shot('settings')
     await page.run(() => document.querySelector('[data-android-card]').click())
   } else shell(`su 0 am start -n ${APP}/.PhoneSettingsActivity`)
-  const lan = await until('the screen', () => screen().find((node) => /other devices|دستگاه‌های دیگر/.test(node.text)))
+  // A list forgets a tap that comes before it has shown the change of the last one.
+  const flip = async (title) => {
+    const row = () => {
+      const nodes = screen()
+      const at = nodes.findIndex((node) => title.test(node.text))
+      return at >= 0 && { ...nodes[at], on: nodes.slice(at).find((node) => node.checkable === 'true').checked }
+    }
+    const before = await until(`the switch ${title.source}`, row)
+    tap(before)
+    await until(`the change of ${title.source}`, () => ![undefined, before.on].includes(row().on))
+  }
+  const lan = /other devices|دستگاه‌های دیگر/
+  await until('the screen', () => screen().find((node) => lan.test(node.text)))
   shot('phone-settings')
-  tap(lan)
+  await flip(lan)
   // Ports 18700 (490C) and 16801 (41A1) open to the network after the restart.
   const sockets = () => shell('cat /proc/net/tcp /proc/net/tcp6')
   await until('access from other devices', () => /\b0+:490C .* 0A /.test(sockets()) && /\b0+:41A1 .* 0A /.test(sockets()))
   shot('phone-settings-lan')
   const address = await until('the address', () => /http:\/\/[\d.]+:18700/.exec(screen().map((node) => node.text).join('\n'))?.[0])
-  tap(screen().find((node) => /^(Start when the phone starts|اجرا هنگام روشن شدن گوشی)$/.test(node.text)))
-  tap(lan)
+  await flip(/^(Start when the phone starts|اجرا هنگام روشن شدن گوشی)$/)
+  await flip(lan)
   await until('no access', () => /0100007F:490C .* 0A /.test(sockets()) && !/\b0+:(490C|41A1) .* 0A /.test(sockets()))
   back()
   if (page) page = await until('the page', openPage)

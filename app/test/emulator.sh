@@ -41,4 +41,13 @@ booted
 adb shell setenforce 1
 become unroot 2000
 
+# Android 16 sometimes stays on mobile data, where other devices cannot reach a phone.
+if [ "$api" -ge 30 ]; then
+  for _ in {1..12}; do
+    [[ $(adb shell ip -4 addr show wlan0 2> /dev/null) == *inet* ]] && break
+    adb shell su 0 cmd wifi connect-network AndroidWifi open > /dev/null 2>&1 || true
+    sleep 5
+  done
+fi
+
 timeout 900 node "$(dirname "$0")/device.mjs" "$apk" ${shots:+"$shots"}
