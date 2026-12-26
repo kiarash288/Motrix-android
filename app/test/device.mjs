@@ -240,12 +240,12 @@ await step('downloads go to the shared Download folder', async () => {
   return task.finalPath
 })
 await step('notification of a finished download', async () => {
-  const posted = await until('notification', () => /channel=done[\s\S]{0,4000}/.exec(shell(`dumpsys notification --noredact`))?.[0])
+  const title = await until('notification', () => /android\.title=[^\n]*sample\.bin[^\n]*/.exec(shell(`dumpsys notification --noredact`))?.[0])
   shell('cmd statusbar expand-notifications')
   await sleep(2_000)
   shot('notification')
   shell('cmd statusbar collapse')
-  return /android\.title=[^\n]*/.exec(posted)?.[0]
+  return title
 })
 await step('a secure download by name', async () => {
   const url = 'https://raw.githubusercontent.com/agalwood/Motrix/v2.7.2/package.json'

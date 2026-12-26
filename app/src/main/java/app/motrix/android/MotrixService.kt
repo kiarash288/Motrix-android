@@ -352,10 +352,12 @@ class MotrixService : Service() {
 
         val title = texts.get(notice.optString("titleKey"), notice.optJSONObject("titleParams")) ?: return
         val body = if (notice.isNull("bodyKey")) null else texts.get(notice.optString("bodyKey"), notice.optJSONObject("bodyParams"))
-        val builder = Notification.Builder(this, if (done) Channels.DONE else Channels.ERROR)
+        val channel = if (done) Channels.DONE else Channels.ERROR
+        val builder = Notification.Builder(this, channel)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(getColor(R.color.accent))
             .setContentTitle(title)
+            .setGroup(NOTICES)
             .setAutoCancel(true)
             .setContentIntent(open(if (taskId == null) "/notifications" else "/downloads/all?task=$taskId"))
         if (body != null) builder.setContentText(body).setStyle(Notification.BigTextStyle().bigText(body))
@@ -365,7 +367,19 @@ class MotrixService : Service() {
                 builder.addAction(Notification.Action.Builder(null, getString(R.string.open_file), open).build())
             }
         }
-        system<NotificationManager>().notify(notice.optString("id"), NOTICE_ID, builder.build())
+        // Without a group of their own, Android would also put the notification with the speed and its buttons among them.
+        val group = Notification.Builder(this, channel)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setColor(getColor(R.color.accent))
+            .setGroup(NOTICES)
+            .setGroupSummary(true)
+            .setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)
+            .setAutoCancel(true)
+            .setContentIntent(open("/notifications"))
+        system<NotificationManager>().run {
+            notify(notice.optString("id"), NOTICE_ID, builder.build())
+            notify(NOTICES, NOTICE_ID, group.build())
+        }
     }
 
     /** A browser extension or another program asks to connect. The page shows this itself while it is open. */
@@ -468,6 +482,7 @@ class MotrixService : Service() {
         private const val TAG = "Motrix"
         private const val STATUS_ID = 1
         private const val NOTICE_ID = 2
+        private const val NOTICES = "notices"
         private const val STATUS_INTERVAL = 2_000L
         private const val PAIRING_TIME = 10 * 60_000L
 
