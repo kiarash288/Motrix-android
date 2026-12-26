@@ -170,6 +170,16 @@ const openPage = async () => {
 }
 const resumed = () => /ResumedActivity[^\n]*? ([\w.]+)\/[\w.$]+/.exec(shell('dumpsys activity activities | grep ResumedActivity'))?.[1]
 const programs = () => shell('ps -A -o ARGS').split('\n').filter((line) => /libnode\.so|libaria2c\.so/.test(line)).length
+/** What the app and its programs keep in memory for themselves. */
+const memory = () => {
+  const uid = /uid:(\d+)/.exec(shell(`pm list packages -U ${APP}`))[1]
+  return shell("su 0 sh -c 'cat /proc/[0-9]*/status' 2> /dev/null | grep -E '^(Name|Uid|RssAnon|VmSwap):'").split('Name:')
+    .filter((process) => process.match(/Uid:\s+(\d+)/)?.[1] === uid)
+    .map((process) => {
+      const sizes = [...process.matchAll(/(?:RssAnon|VmSwap):\s+(\d+)/g)].map(([, size]) => Number(size))
+      return `${process.trim().split('\n')[0]} ${Math.round(sizes.reduce((sum, size) => sum + size, 0) / 1024)} MB`
+    }).join(', ')
+}
 const field = (text) => [...document.querySelectorAll('textarea, input')].some((e) => e.value.includes(text))
 const formClosed = () => !document.querySelector('[data-slot="add-task-form-footer"]')
 const back = () => shell('input keyevent KEYCODE_BACK')
@@ -425,6 +435,7 @@ await step('yt-dlp and FFmpeg install and save a video with its sound', async ()
   expect(video.toString('latin1').split('trak').length === 3, 'the video or its sound is missing')
   return `${version}, ${active.version}, ${path.basename(finalPath)}`
 })
+await step('memory', memory)
 await step('quit from the notification', async () => {
   expect(programs() >= 2, `only ${programs()} programs were running`)
   const quit = await notificationButton(/^(quit|خروج)$/i)

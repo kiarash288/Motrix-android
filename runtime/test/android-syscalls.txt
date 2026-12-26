@@ -1,7 +1,8 @@
 # The system calls that Android's filter lets an app on an arm64 phone make, by the
 # API level since which every version allows them. All others raise SIGSYS.
 # Source: libc/SYSCALLS.TXT and libc/SECCOMP_*.TXT of bionic, tags android-8.0.0_r1
-# to android-16.0.0_r1.
+# to android-16.0.0_r1. The filter in the system image of Android 17 (API 37.2) allows
+# all of these and a few more.
 26: accept4 bind brk capget capset chdir clock_getres clock_gettime clock_nanosleep clone close
   connect copy_file_range dup dup3 epoll_create1 epoll_ctl epoll_pwait eventfd2 execve execveat exit
   exit_group faccessat fadvise64 fallocate fchdir fchmod fchmodat fchown fchownat fcntl fdatasync
