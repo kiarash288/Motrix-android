@@ -87,6 +87,7 @@ export function createAndroidWaiting(deps: {
   getTasks: () => DownloadTask[]
   run: (command: CommandChannel, payload: unknown) => Promise<unknown>
   userDataDir: string
+  onCheck: () => void
   onError: (error: unknown) => void
 }) {
   const { eventBus, getTasks, run } = deps
@@ -161,6 +162,7 @@ export function createAndroidWaiting(deps: {
       .catch(deps.onError)
       .finally(() => {
         checking = false
+        deps.onCheck()
         clearTimeout(timer)
         if (started && waiting.size > 0) timer = setTimeout(wake, 1_000)
       })
@@ -322,11 +324,13 @@ export function createAndroidStats(
   }
   // The engine rests ten seconds between statistics when it has nothing to do.
   // The phone should hear at once that a task began or that the last one ended.
-  eventBus.on(Events.TaskUpdated, () => {
+  const refresh = () => {
     if (last && change(work()) !== last.change) publish(last.stats)
-  })
+  }
+  eventBus.on(Events.TaskUpdated, refresh)
   return {
     publish,
+    refresh,
     queryHandlers: {
       [Queries.GetStats]: async () => ({ ...deps.getStats(), ...work() }),
     },

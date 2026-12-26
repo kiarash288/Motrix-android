@@ -103,6 +103,23 @@ await step('open file reaches the phone', async () => {
   await shot('details')
   return (await calls('openFile'))[0][1].split('/').pop()
 })
+await step('list for a phone, with details after a touch', async () => {
+  await send('navigate', { path: '/downloads/all' })
+  const details = page.locator('.downloads-inspector-popup')
+  for (let i = 0; i < 2 && (await details.count()); i++) { await back(); await details.waitFor({ state: 'detached' }) }
+  const row = page.locator('[data-task-id]').first()
+  const list = page.locator('[data-testid="virtual-list-container"]')
+  expect(await list.evaluate((e) => e.scrollWidth <= e.clientWidth), 'the list is wider than the phone')
+  await row.tap()
+  await details.waitFor()
+  await back()
+  await details.waitFor({ state: 'detached' })
+  expect((await page.locator('[data-task-id][aria-selected=true]').count()) === 0, 'the download stays selected')
+  // The back key also takes back a selection.
+  await row.getByRole('checkbox').tap()
+  await back()
+  expect((await page.locator('[data-task-id][aria-selected=true]').count()) === 0 && /downloads/.test(page.url()), page.url())
+})
 await step('back returns to the dashboard, then leaves', async () => {
   for (let i = 0; i < 4 && !/#\/$/.test(page.url()); i++) { await back(); await page.waitForTimeout(400) }
   expect(/#\/$/.test(page.url()), page.url())

@@ -97,9 +97,13 @@
       const layers = document.querySelectorAll(
         '[role="dialog"]:not([hidden]), [role="alertdialog"]:not([hidden]), [role="menu"], [role="listbox"]'
       )
-      const layer = [...layers].filter((e) => e.getClientRects().length > 0).pop()
-      if (layer) {
-        const target = layer.contains(document.activeElement) ? document.activeElement : layer
+      // Messages at the top of the screen are dialogs too, but go away by themselves.
+      const layer = [...layers].filter((e) => e.getClientRects().length > 0 && !e.closest('[aria-live]')).pop()
+      const list = document.querySelector('[data-downloads-grid]')
+      const selection = list?.querySelector('[role="columnheader"] [role="checkbox"]:not([aria-checked="false"])')
+      if (layer || selection) {
+        const focused = document.activeElement
+        const target = layer ? (layer.contains(focused) ? focused : layer) : list
         target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }))
         return true
       }
