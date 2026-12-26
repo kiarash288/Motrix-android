@@ -11,12 +11,14 @@ import android.os.CancellationSignal
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.DataInputStream
 import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.Executors
 
 /** Follows the active network and writes its addresses down for the server. */
@@ -157,7 +159,8 @@ class DnsForwarder(private val servers: () -> List<InetAddress>) {
                     val packet = DatagramPacket(ByteArray(4096), 4096)
                     upstream.receive(packet)
                     if (packet.length >= 12 && packet.data[0] == question[0] && packet.data[1] == question[1]) {
-                        return packet.data.copyOf(packet.length)
+                        val cut = packet.data[2].toInt() and 2 != 0
+                        return if (cut) forwardLong(question, server) else packet.data.copyOf(packet.length)
                     }
                 }
             } catch (_: Exception) {
@@ -165,6 +168,14 @@ class DnsForwarder(private val servers: () -> List<InetAddress>) {
             }
         }
         return null
+    }
+
+    /** Asks again over TCP, because the answer did not fit into one packet. */
+    private fun forwardLong(question: ByteArray, server: InetAddress): ByteArray = Socket().use { upstream ->
+        upstream.soTimeout = 2_500
+        upstream.connect(InetSocketAddress(server, 53), 2_500)
+        upstream.getOutputStream().write(byteArrayOf((question.size shr 8).toByte(), question.size.toByte()) + question)
+        DataInputStream(upstream.getInputStream()).run { ByteArray(readUnsignedShort()).also(::readFully) }
     }
 
     private companion object {

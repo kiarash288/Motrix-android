@@ -35,6 +35,9 @@
     <string name="boot_summary">Continues your downloads after a restart</string>
     <string name="idle_title">Close when idle</string>
     <string name="idle_summary">A few minutes after you leave the app, if nothing is downloading</string>
+    <string name="notifications_title">Notifications</string>
+    <string name="notifications_on">Download speed, finished downloads and errors</string>
+    <string name="notifications_off">Off, so the speed and finished downloads are not shown. Tap to turn them on.</string>
     <string name="battery_title">Battery limits</string>
     <string name="battery_summary">Android may stop long downloads. Tap to allow Motrix to keep running.</string>
     <string name="battery_ok">Motrix may keep running in the background</string>

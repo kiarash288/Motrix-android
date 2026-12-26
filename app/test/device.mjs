@@ -150,6 +150,8 @@ const rpc = async (kind, name, ...args) => {
   expect(response.ok, `${name}: ${response.status} ${text}`)
   return text ? JSON.parse(text) : null
 }
+// The way the home screen does it. Android 13 and later then ask whether an app may show notifications.
+const launch = () => shell(`am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n ${APP}/.MainActivity`)
 const share = (text) => shell(`am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT '${text}' -n ${APP}/.MainActivity`)
 const finished = (name, ms) => until(`${name} is downloaded`, async () => {
   const task = (await rpc('query', 'listTasks')).find((t) => JSON.stringify(t).includes(name))
@@ -159,11 +161,12 @@ const finished = (name, ms) => until(`${name} is downloaded`, async () => {
 const engineReady = async () => (await (await fetch(`http://127.0.0.1:${rpc.port}/healthz`)).json()).engine?.state === 'ready'
 const openPage = async () => {
   const next = await Page.open()
-  return (await next.run(() => Boolean(window.MotrixAndroid && document.querySelector('[data-slot="sidebar-wrapper"]')))) && next
+  const drawn = await next.run(() => Boolean(window.MotrixAndroid && document.querySelector('[data-slot="sidebar-wrapper"]')))
+  return drawn && !screen().some((node) => node['resource-id'].endsWith('/status')) && next
 }
 const programs = () => shell('ps -A -o ARGS').split('\n').filter((line) => /libnode\.so|libaria2c\.so/.test(line)).length
 const field = (text) => [...document.querySelectorAll('textarea, input')].some((e) => e.value.includes(text))
-const noDialog = () => ![...document.querySelectorAll('[role=dialog], [role=alertdialog]')].some((e) => e.getClientRects().length)
+const formClosed = () => !document.querySelector('[data-slot="add-task-form-footer"]')
 const back = () => shell('input keyevent KEYCODE_BACK')
 
 await step('install', () => {
@@ -172,7 +175,7 @@ await step('install', () => {
   return answer
 })
 const running = await step('first start', async () => {
-  shell(`am start -W -n ${APP}/.MainActivity`)
+  launch()
   const seen = new Set()
   await until('the page', async () => {
     const nodes = screen()
@@ -192,6 +195,7 @@ const running = await step('first start', async () => {
     return (await engineReady()) && (!modern || (page = await openPage()))
   }, 180_000)
   shot('dashboard')
+  if (page && sdk >= 33) expect(await page.run(() => document.documentElement.lang === 'fa'), 'the page is not in the language of the app')
   const filter = /Seccomp:\s*(\d)/.exec(shell(`cat /proc/$(pidof ${APP})/status`))?.[1]
   return `${filter === '0' ? 'without' : 'with'} the system call filter, ${page ? await page.run(() => `${document.documentElement.lang} ${innerWidth}x${innerHeight}`) : 'no page'}`
 })
@@ -233,7 +237,7 @@ if (page) {
     shell(`am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d '${magnet}'`)
     await page.until('the form', field, magnet)
     back()
-    await page.until('the form closes', noDialog)
+    await page.until('the form closes', formClosed)
   })
   await step('torrent file from another app', async () => {
     const torrent = `d8:announce18:http://t.test/annc4:infod6:lengthi5e4:name9:hello.txt12:piece lengthi16384e6:pieces20:${'x'.repeat(20)}ee`
@@ -244,9 +248,9 @@ if (page) {
     await page.until('the file list', () => [...document.querySelectorAll('[role=dialog]')].some((e) => e.innerText.includes('hello.txt')))
     shot('torrent')
     back()
-    await page.until('the question', () => document.querySelector('[role=alertdialog]'))
+    await page.until('the question', () => Boolean(document.querySelector('[role=alertdialog]')))
     await page.run(() => [...document.querySelectorAll('[role=alertdialog] button')].pop().click())
-    await page.until('the form closes', noDialog)
+    await page.until('the form closes', formClosed)
   })
   await step('dark theme of the phone', async () => {
     await page.run(() => window.motrixAndroid.receive('navigate', { path: '/downloads/all' }))
@@ -260,7 +264,7 @@ if (page) {
   })
   await step('phone settings', async () => {
     await page.run(() => window.motrixAndroid.receive('navigate', { path: '/settings' }))
-    await page.until('the card', () => document.querySelector('[data-android-card]'))
+    await page.until('the card', () => Boolean(document.querySelector('[data-android-card]')))
     shot('settings')
     await page.run(() => document.querySelector('[data-android-card]').click())
     const lan = await until('the screen', () => screen().find((node) => /other devices|دستگاه‌های دیگر/.test(node.text)))
@@ -330,7 +334,7 @@ await step('quit from the notification', async () => {
 })
 await step('closes itself in the background, and comes back', async () => {
   const open = async () => {
-    shell(`am start -W -n ${APP}/.MainActivity`)
+    launch()
     await until('the engine', engineReady)
     if (modern) page = await until('the page', openPage)
   }

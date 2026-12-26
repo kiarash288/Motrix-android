@@ -1,3 +1,93 @@
+diff --git a/src/core/ffmpeg/verified-install.ts b/src/core/ffmpeg/verified-install.ts
+index d185685..a830469 100644
+--- a/src/core/ffmpeg/verified-install.ts
++++ b/src/core/ffmpeg/verified-install.ts
+@@ -656,6 +656,25 @@ async function extractVerifiedTar(
+   }
+ }
+ 
++/** GitHub's API answers 60 requests an hour for each address, and phones share
++ * theirs. The website names the latest release too; the signature still decides. */
++async function latestTagFromWebsite(
++  fetcher: typeof fetch,
++  signal: AbortSignal
++): Promise<string | undefined> {
++  const website = `https://github.com/${FFMPEG_REPOSITORY}/releases`
++  const response = await fetcher(`${website}/latest`, {
++    signal,
++    redirect: 'manual',
++    credentials: 'omit',
++  }).catch(() => undefined)
++  await response?.body?.cancel().catch(() => {})
++  const location = response?.headers.get('location') ?? ''
++  return location.startsWith(`${website}/tag/v`)
++    ? location.slice(`${website}/tag/`.length)
++    : undefined
++}
++
+ /** Both new installs and legacy discovery require an immutable, signed release. */
+ async function fetchVerifiedFfmpegRelease(
+   arch: 'x64' | 'arm64',
+@@ -665,6 +684,7 @@ async function fetchVerifiedFfmpegRelease(
+   onMetadata?: (version: string, phase: 'metadata' | 'verifying') => void,
+   release?: z.infer<typeof releaseApiSchema>
+ ) {
++  let websiteTag: string | undefined
+   const latestRaw =
+     release ??
+     JSON.parse(
+@@ -674,7 +694,7 @@ async function fetchVerifiedFfmpegRelease(
+           1024 * 1024,
+           fetcher,
+           signal
+-        ).catch((error: unknown) => {
++        ).catch(async (error: unknown) => {
+           if (
+             error instanceof FfmpegDownloadUnavailableError &&
+             error.status === 404 &&
+@@ -686,15 +706,22 @@ async function fetchVerifiedFfmpegRelease(
+               'No formal FFmpeg release'
+             )
+           }
++          if (
++            error instanceof FfmpegDownloadUnavailableError &&
++            (error.status === 403 || error.status === 429)
++          )
++            websiteTag = await latestTagFromWebsite(fetcher, signal)
++          if (websiteTag) return Buffer.from('null')
+           throw error
+         })
+       ).toString('utf8')
+     )
+   const parsed = releaseApiSchema.safeParse(latestRaw)
+   if (
+-    !parsed.success ||
+-    latestRaw.html_url !==
+-      `https://github.com/${FFMPEG_REPOSITORY}/releases/tag/${latestRaw.tag_name}`
++    !websiteTag &&
++    (!parsed.success ||
++      latestRaw.html_url !==
++        `https://github.com/${FFMPEG_REPOSITORY}/releases/tag/${latestRaw.tag_name}`)
+   ) {
+     throw new AppError(
+       ErrorCode.FfmpegReleaseUnavailable,
+@@ -703,7 +730,7 @@ async function fetchVerifiedFfmpegRelease(
+   }
+   const latest = parsed.data
+   const version = ffmpegReleaseVersionSchema.parse(
+-    String(latest.tag_name).replace(/^v/, '')
++    String(websiteTag ?? latest?.tag_name).replace(/^v/, '')
+   )
+   const tag = `v${version}`
+   const base = releaseBase(version)
+@@ -722,6 +749,7 @@ async function fetchVerifiedFfmpegRelease(
+   )
+   onMetadata?.(version, 'verifying')
+   const verified = verifyFfmpegRelease(raw, sig, arch, tag, platform)
++  if (!latest) return { ...verified, raw, sig, version, base }
+   const assetNames = new Set(latest.assets.map((asset) => asset.name))
+   if (
+     assetNames.size !== latest.assets.length ||
 diff --git a/src/core/plugin/operations/operation-handlers.ts b/src/core/plugin/operations/operation-handlers.ts
 index 01184bc..b4db834 100644
 --- a/src/core/plugin/operations/operation-handlers.ts
@@ -35,6 +125,44 @@ index 0b1e204..842c230 100644
    catalog(): OperationDescriptor[] {
      return this.deps.registry.list().flatMap((item) => {
        const plugin = this.deps.registry.get(item.id)
+diff --git a/src/core/torrent/magnet-follow-reconciler.ts b/src/core/torrent/magnet-follow-reconciler.ts
+index f590c54..8b56ec0 100644
+--- a/src/core/torrent/magnet-follow-reconciler.ts
++++ b/src/core/torrent/magnet-follow-reconciler.ts
+@@ -124,7 +124,17 @@ export async function reconcileFollowedMagnetTasks(
+     rawByGid.set(raw.gid, raw)
+   }
+ 
+-  for (const raw of rawTasks) {
++  // The engine can speak of the real download before it says that the metadata
++  // is complete. Without its owner, the download would become a second task.
++  const metadata: Aria2TaskStatus[] = []
++  for (const { following } of rawTasks) {
++    if (!following || rawByGid.has(following)) continue
++    if (!deps.taskManager.getByEngineTaskId(following)) continue
++    const raw = await deps.lookupFollowedTask?.(following).catch(() => null)
++    if (raw) metadata.push(raw)
++  }
++
++  for (const raw of [...metadata, ...rawTasks]) {
+     const nextGid = getFollowedBtGid(raw)
+     if (!nextGid) continue
+     if (deps.taskManager.isEngineTaskIdRetired(raw.gid)) {
+diff --git a/src/renderer/app-root.tsx b/src/renderer/app-root.tsx
+index b358461..831db49 100644
+--- a/src/renderer/app-root.tsx
++++ b/src/renderer/app-root.tsx
+@@ -92,7 +92,9 @@ function Root({
+ }
+ 
+ export async function startRenderer(rootContainer: HTMLElement): Promise<void> {
+-  if (transport.platform !== 'web') await bootstrapRendererLocale(windowId)
++  // The Android app signs in before it loads the page.
++  if (transport.platform !== 'web' || 'MotrixAndroid' in window)
++    await bootstrapRendererLocale(windowId)
+   const root = createRoot(rootContainer)
+ 
+   if (windowId === 'add-task') {
 diff --git a/src/renderer/components/add-task/media-draft-panel.tsx b/src/renderer/components/add-task/media-draft-panel.tsx
 index 3808b9e..06b3aa3 100644
 --- a/src/renderer/components/add-task/media-draft-panel.tsx

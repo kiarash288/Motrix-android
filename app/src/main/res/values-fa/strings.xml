@@ -34,6 +34,9 @@
     <string name="boot_summary">پس از راه‌اندازی دوباره، دانلودها ادامه پیدا می‌کنند</string>
     <string name="idle_title">بستن خودکار هنگام بیکاری</string>
     <string name="idle_summary">چند دقیقه پس از بیرون رفتن از برنامه، اگر دانلودی در جریان نباشد</string>
+    <string name="notifications_title">اعلان‌ها</string>
+    <string name="notifications_on">سرعت دانلود، پایان دانلودها و خطاها</string>
+    <string name="notifications_off">خاموش است و سرعت و پایان دانلودها دیده نمی‌شود. برای روشن کردن لمس کنید.</string>
     <string name="battery_title">محدودیت باتری</string>
     <string name="battery_summary">اندروید ممکن است دانلودهای طولانی را متوقف کند. برای اجازهٔ کار در پس‌زمینه لمس کنید.</string>
     <string name="battery_ok">اجازهٔ کار در پس‌زمینه داده شده است</string>

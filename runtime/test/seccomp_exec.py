@@ -3,7 +3,9 @@
 usage: seccomp_exec.py <program> [argument ...]
 ANDROID_API chooses the Android version; 26 is the strictest that the app supports.
 """
+import errno
 import os
+import socket
 import sys
 
 import pyseccomp as seccomp
@@ -30,6 +32,10 @@ if seccomp.system_arch() == seccomp.Arch.X86_64:
             allowed.add(name)
 
 flt = seccomp.SyscallFilter(seccomp.TRAP)
+if level > 30:  # SELinux keeps the list of network addresses from apps
+    allowed.remove("socket")
+    flt.add_rule(seccomp.ALLOW, "socket", seccomp.Arg(0, seccomp.NE, socket.AF_NETLINK))
+    flt.add_rule(seccomp.ERRNO(errno.EACCES), "socket", seccomp.Arg(0, seccomp.EQ, socket.AF_NETLINK))
 for name in sorted(allowed):
     if seccomp.resolve_syscall(seccomp.system_arch(), name) != -1:  # known to libseccomp
         flt.add_rule(seccomp.ALLOW, name)
