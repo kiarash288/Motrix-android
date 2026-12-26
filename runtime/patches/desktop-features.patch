@@ -1,5 +1,5 @@
 diff --git a/src/core/ffmpeg/verified-install.ts b/src/core/ffmpeg/verified-install.ts
-index d185685..a830469 100644
+index d185685..5ae8433 100644
 --- a/src/core/ffmpeg/verified-install.ts
 +++ b/src/core/ffmpeg/verified-install.ts
 @@ -656,6 +656,25 @@ async function extractVerifiedTar(
@@ -88,6 +88,215 @@ index d185685..a830469 100644
    const assetNames = new Set(latest.assets.map((asset) => asset.name))
    if (
      assetNames.size !== latest.assets.length ||
+@@ -990,7 +1018,7 @@ export async function installVerifiedFfmpeg(options: {
+   }
+   const signal = AbortSignal.any([
+     cancellation.signal,
+-    AbortSignal.timeout(10 * 60 * 1000),
++    AbortSignal.timeout(30 * 60 * 1000),
+   ])
+   const fetcher = options.fetcher ?? fetch
+   let staging: string | undefined
+diff --git a/src/core/media/media-tool-fetch.test.ts b/src/core/media/media-tool-fetch.test.ts
+index b21f0c6..9641e87 100644
+--- a/src/core/media/media-tool-fetch.test.ts
++++ b/src/core/media/media-tool-fetch.test.ts
+@@ -174,4 +174,67 @@ describe('media tool installation proxy', () => {
+     await pending
+     await vi.waitFor(() => expect(network.sockets.size).toBe(0))
+   })
++
++  it('goes on where a lost connection broke off', async () => {
++    const asset = Buffer.from(Array.from({ length: 90_000 }, (_, i) => i % 251))
++    const ranges: (string | undefined)[] = []
++    const origin = await network.listen(
++      createServer((req, res) => {
++        const from = Number(/^bytes=(\d+)-$/.exec(req.headers.range ?? '')?.[1])
++        ranges.push(req.headers.range)
++        // No answer at all, then two answers that break off after 30 kB.
++        if (ranges.length === 1) return res.destroy()
++        res.writeHead(from ? 206 : 200, {
++          'content-length': asset.length - (from || 0),
++          ...(from && {
++            'content-range': `bytes ${from}-${asset.length - 1}/${asset.length}`,
++          }),
++        })
++        if (ranges.length === 4) return res.end(asset.subarray(from))
++        res.write(asset.subarray(from || 0, (from || 0) + 30_000), () =>
++          setTimeout(() => res.destroy(), 50)
++        )
++      })
++    )
++    const received = await withMediaToolFetch(
++      proxySettingsSchema.parse({}),
++      async (fetcher) => {
++        const response = await fetcher(
++          `http://127.0.0.1:${origin}/asset`,
++          releaseRequest
++        )
++        expect(response.status).toBe(200)
++        return Buffer.from(await response.arrayBuffer())
++      }
++    )
++    expect(received.equals(asset)).toBe(true)
++    expect(ranges).toEqual([
++      undefined,
++      undefined,
++      'bytes=30000-',
++      'bytes=60000-',
++    ])
++  }, 15_000)
++
++  it('stops when the rest of an answer cannot be asked for', async () => {
++    let requests = 0
++    const origin = await network.listen(
++      createServer((_req, res) => {
++        requests += 1
++        res.writeHead(200, {
++          'content-length': 100,
++          'content-encoding': 'gzip',
++        })
++        res.write('part', () => setTimeout(() => res.destroy(), 50))
++      })
++    )
++    await expect(
++      withMediaToolFetch(proxySettingsSchema.parse({}), async (fetcher) =>
++        (
++          await fetcher(`http://127.0.0.1:${origin}/asset`, releaseRequest)
++        ).arrayBuffer()
++      )
++    ).rejects.toThrow()
++    expect(requests).toBe(1)
++  })
+ })
+diff --git a/src/core/media/media-tool-fetch.ts b/src/core/media/media-tool-fetch.ts
+index ae270c9..3bb846e 100644
+--- a/src/core/media/media-tool-fetch.ts
++++ b/src/core/media/media-tool-fetch.ts
+@@ -1,8 +1,89 @@
++import { ReadableStream as NodeStream } from 'node:stream/web'
++import { setTimeout as pause } from 'node:timers/promises'
+ import { decideAria2ProxyRoute } from '@core/proxy/aria2-proxy-routing'
+ import { ProxyDispatchers } from '@core/proxy/proxy-dispatchers'
+ import { proxyToUrl } from '@core/proxy/serializers'
+ import type { ProxySettings } from '@shared/types/settings'
+-import { fetch as undiciFetch } from 'undici'
++import { type Dispatcher, fetch as undiciFetch } from 'undici'
++
++/** A phone loses its connection for a moment, or moves to another network. */
++const PAUSES = [1_000, 3_000, 10_000, 20_000, 30_000]
++const SILENCE = 30_000
++
++/** Asks again when no answer comes, and for the rest when an answer breaks off. */
++async function persistentGet(
++  target: URL,
++  signal: AbortSignal | null | undefined,
++  route: Dispatcher
++): Promise<Response> {
++  const dispatcher = route.compose(
++    (dispatch) => (options, handler) =>
++      dispatch(
++        { ...options, headersTimeout: SILENCE, bodyTimeout: SILENCE },
++        handler
++      )
++  )
++  let received = 0
++  let failures = 0
++  const get = async () => {
++    const response = await undiciFetch(target, {
++      method: 'GET',
++      redirect: 'manual',
++      credentials: 'omit',
++      signal,
++      dispatcher,
++      headers: received > 0 ? { range: `bytes=${received}-` } : {},
++    })
++    const range = response.headers.get('content-range')
++    if (
++      response.status >= 500 ||
++      (received > 0 && !range?.startsWith(`bytes ${received}-`))
++    ) {
++      await response.body?.cancel().catch(() => {})
++      throw new Error(`The release server answered ${response.status}`)
++    }
++    return response
++  }
++  const persist = async (failure?: unknown): ReturnType<typeof get> => {
++    for (let error = failure; ; ) {
++      if (error) {
++        // Without any answer, the person should soon hear that it does not work.
++        const pauses = received > 0 ? PAUSES : PAUSES.slice(0, 2)
++        if (signal?.aborted || failures >= pauses.length) throw error
++        await pause(pauses[failures++], undefined, {
++          signal: signal ?? undefined,
++        })
++      }
++      try {
++        return await get()
++      } catch (next) {
++        error = next
++      }
++    }
++  }
++  const first = await persist()
++  async function* content() {
++    for (let { body } = first; body; ) {
++      try {
++        for await (const chunk of body) {
++          received += chunk.length
++          failures = 0
++          yield chunk as Uint8Array
++        }
++        return
++      } catch (error) {
++        // Positions in a compressed answer are not positions in the file.
++        if (first.headers.has('content-encoding')) throw error
++        body = (await persist(error)).body
++      }
++    }
++  }
++  const body = first.status === 200 ? NodeStream.from(content()) : first.body
++  return new Response(body as ReadableStream<Uint8Array> | null, {
++    status: first.status,
++    headers: Object.fromEntries(first.headers),
++  })
++}
+ 
+ /** All hops of one install share the saved application-update proxy and its credentials. */
+ export async function withMediaToolFetch<T>(
+@@ -43,18 +124,8 @@ export async function withMediaToolFetch<T>(
+         route === 'proxy' && endpoint
+           ? dispatchers.forProxy(endpoint, target)
+           : dispatchers.direct
+-      const response = await undiciFetch(target, {
+-        method: 'GET',
+-        redirect: 'manual',
+-        credentials: 'omit',
+-        signal: init.signal,
+-        dispatcher,
+-      })
+       // The release downloader validates each redirect and reads a size-bounded body.
+-      return new Response(response.body as ReadableStream<Uint8Array> | null, {
+-        status: response.status,
+-        headers: Object.fromEntries(response.headers),
+-      })
++      return persistentGet(target, init.signal, dispatcher)
+     })
+   } finally {
+     await dispatchers.destroy()
+diff --git a/src/core/media/ytdlp/managed-ytdlp.ts b/src/core/media/ytdlp/managed-ytdlp.ts
+index 2835167..b3efa18 100644
+--- a/src/core/media/ytdlp/managed-ytdlp.ts
++++ b/src/core/media/ytdlp/managed-ytdlp.ts
+@@ -174,7 +174,7 @@ export class ManagedYtdlp {
+       this.publish({ phase: 'failed', error: 'unsupported' })
+       return { ...this.state }
+     }
+-    const signal = AbortSignal.any([cancel, AbortSignal.timeout(180_000)])
++    const signal = AbortSignal.any([cancel, AbortSignal.timeout(30 * 60_000)])
+     let stage: string | undefined
+     let failure: Failure = 'install'
+     try {
 diff --git a/src/core/plugin/operations/operation-handlers.ts b/src/core/plugin/operations/operation-handlers.ts
 index 01184bc..b4db834 100644
 --- a/src/core/plugin/operations/operation-handlers.ts
