@@ -182,6 +182,18 @@ const memory = () => {
       return `${process.trim().split('\n')[0]} ${Math.round(sizes.reduce((sum, size) => sum + size, 0) / 1024)} MB`
     }).join(', ')
 }
+const openPhoneSettings = () => shell(`su 0 am start -n ${APP}/.PhoneSettingsActivity`)
+/** Changes a switch of the phone settings. The list forgets a tap that comes before it has shown the change of the last one. */
+const flip = async (title) => {
+  const row = () => {
+    const nodes = screen()
+    const at = nodes.findIndex((node) => title.test(node.text))
+    return at >= 0 && { ...nodes[at], on: nodes.slice(at).find((node) => node.checkable === 'true').checked }
+  }
+  const before = await until(`the switch ${title.source}`, row)
+  tap(before)
+  await until(`the change of ${title.source}`, () => ![undefined, before.on].includes(row().on))
+}
 const field = (text) => [...document.querySelectorAll('textarea, input')].some((e) => e.value.includes(text))
 const formClosed = () => !document.querySelector('[data-slot="add-task-form-footer"]')
 const back = () => shell('input keyevent KEYCODE_BACK')
@@ -313,18 +325,7 @@ await step('phone settings', async () => {
     await page.until('the card', () => Boolean(document.querySelector('[data-android-card]')))
     shot('settings')
     await page.run(() => document.querySelector('[data-android-card]').click())
-  } else shell(`su 0 am start -n ${APP}/.PhoneSettingsActivity`)
-  // A list forgets a tap that comes before it has shown the change of the last one.
-  const flip = async (title) => {
-    const row = () => {
-      const nodes = screen()
-      const at = nodes.findIndex((node) => title.test(node.text))
-      return at >= 0 && { ...nodes[at], on: nodes.slice(at).find((node) => node.checkable === 'true').checked }
-    }
-    const before = await until(`the switch ${title.source}`, row)
-    tap(before)
-    await until(`the change of ${title.source}`, () => ![undefined, before.on].includes(row().on))
-  }
+  } else openPhoneSettings()
   const lan = /other devices|دستگاه‌های دیگر/
   await until('the screen', () => screen().find((node) => lan.test(node.text)))
   shot('phone-settings')
@@ -435,6 +436,37 @@ await step('yt-dlp and FFmpeg install and save a video with its sound', async ()
   return `${version}, ${active.version}, ${path.basename(finalPath)}`
 })
 if (sdk >= 30) await step('memory', memory)
+await step('downloads wait for the network that the user wants', async () => {
+  const { taskId } = await rpc('command', 'createTask', { type: 'http', uris: [`${web}/slower.bin`], connections: 1, saveDir: '/storage/emulated/0/Download/Motrix' })
+  const becomes = (status) => until(status, async () => (await rpc('query', 'getTaskDetail', taskId)).status === status, 90_000)
+  const says = (title) => until(title.source, () => title.test(shell('dumpsys notification --noredact')), 30_000)
+  const wifiOnly = async () => {
+    openPhoneSettings()
+    await flip(/^(Only on Wi-Fi|فقط با وای‌فای)$/)
+    back()
+  }
+  await becomes('downloading')
+  await wifiOnly()
+  try {
+    shell('svc wifi disable')
+    await becomes('paused')
+    await says(/android\.title=.*(Waiting for Wi-Fi|منتظر وای‌فای)/)
+    expect(!/PARTIAL_WAKE_LOCK\s+'motrix:downloads'/.test(shell('dumpsys power')), 'the phone stays awake')
+    shell('cmd statusbar expand-notifications')
+    await sleep(2_000)
+    shot('waiting')
+    shell('cmd statusbar collapse')
+    shell('svc data disable')
+    await says(/android\.title=.*(Waiting for internet|منتظر اینترنت)/)
+  } finally {
+    shell('svc data enable')
+    shell('svc wifi enable')
+  }
+  if (sdk >= 30) shell('su 0 cmd wifi connect-network AndroidWifi open || true')
+  await becomes('downloading')
+  await wifiOnly()
+  await rpc('command', 'removeTask', { taskId, deleteWithFiles: true })
+})
 await step('quit from the notification', async () => {
   expect(programs() >= 2, `only ${programs()} programs were running`)
   const quit = await notificationButton(/^(quit|خروج)$/i)
@@ -446,10 +478,15 @@ await step('quit from the notification', async () => {
 await step('starts and stops with the quick settings tile', async () => {
   const tile = `${APP}/.MotrixTile`
   shell(`cmd statusbar add-tile ${tile}`)
-  shell('cmd statusbar expand-settings')
   // The notifications of Motrix are below the tiles.
-  const tapTile = async () => tap(await until('the tile', () =>
-    screen().filter((node) => /^Motrix(,|$)/.test(node.text || node['content-desc'])).sort((a, b) => middle(a).y - middle(b).y)[0]))
+  const tapTile = async () => tap(await until('the tile', async () => {
+    const [found] = screen().filter((node) => node.package === 'com.android.systemui' && /^Motrix(,|$)/.test(node.text || node['content-desc']))
+      .sort((a, b) => middle(a).y - middle(b).y)
+    if (found) return found
+    // Android forgets this while it is busy.
+    shell('cmd statusbar expand-settings')
+    await sleep(1_500)
+  }))
   await tapTile()
   await until('all programs start', () => programs() >= 2, 30_000)
   await until('the engine', engineReady)

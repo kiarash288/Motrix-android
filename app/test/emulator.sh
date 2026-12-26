@@ -10,10 +10,20 @@ export ANDROID_AVD_HOME=$work
 image="system-images;android-$api;google_apis;x86_64"
 sdkmanager --install platform-tools emulator "$image" < <(yes 2> /dev/null) > /dev/null
 avdmanager create avd --name motrix --package "$image" --device pixel_6 <<< no > /dev/null
+# Android 17 fills the usual size when it starts for the first time, and then restarts again and again.
+sed -i '/^disk.dataPartition.size/d' "$work/motrix.avd/config.ini"
+echo 'disk.dataPartition.size=12G' >> "$work/motrix.avd/config.ini"
 emulator -avd motrix -no-window -no-audio -no-boot-anim -no-snapshot -gpu software -memory 4096 > "$work/log" 2>&1 &
 emulator=$!
 trap 'kill $emulator 2> /dev/null || tail -40 "$work/log"; wait $emulator || true; rm -rf "$work"' EXIT
 
+report() {
+  tail -20 "$work/log"
+  df -h "$work" | tail -1
+  timeout 20 adb shell df -h /data || true
+  timeout 20 adb logcat -d -b crash -t 150 || true
+  timeout 20 adb logcat -d -b system,main -t 50 '*:E' || true
+}
 booted() {
   for _ in {1..150}; do
     if [ "$(timeout 10 adb shell getprop sys.boot_completed 2> /dev/null)" = 1 ] &&
@@ -24,10 +34,7 @@ booted() {
     kill -0 $emulator 2> /dev/null || break
     sleep 2
   done
-  tail -20 "$work/log"
-  df -h "$work" | tail -1
-  timeout 20 adb logcat -d -b crash -t 150 || true
-  timeout 20 adb logcat -d -b system,main -t 50 '*:E' || true
+  report
   return 1
 }
 booted
@@ -59,4 +66,8 @@ if [ "${api%.*}" -ge 30 ]; then
   booted
 fi
 
-timeout 900 node "$(dirname "$0")/device.mjs" "$apk" ${shots:+"$shots"}
+# Every start after the second one means that Android crashed.
+echo "Android started $(adb shell getprop sys.system_server.start_count) times, $(adb shell df -h /data | tail -1 | awk '{ print $4 }') free"
+timeout 900 node "$(dirname "$0")/device.mjs" "$apk" ${shots:+"$shots"} && exit
+[ "${api%.*}" -lt 37 ] || report
+exit 1
