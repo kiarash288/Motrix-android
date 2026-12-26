@@ -272,6 +272,8 @@ class MotrixService : Service() {
     private fun onStats(next: JSONObject) {
         main.post {
             stats = next
+            // The downloads that "Quit" asked about are done.
+            if (askingToQuit && busyTasks() == 0) return@post quit()
             updateLocks()
             closeWhenIdle()
             val wait = lastStatus + STATUS_INTERVAL - SystemClock.elapsedRealtime()

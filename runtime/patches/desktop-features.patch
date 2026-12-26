@@ -632,7 +632,7 @@ index 949d2d9..64d2686 100644
      : rejected('authority-mismatch')
  }
 diff --git a/src/server/index.ts b/src/server/index.ts
-index 82e6f52..110b695 100644
+index 82e6f52..7bac26d 100644
 --- a/src/server/index.ts
 +++ b/src/server/index.ts
 @@ -126,6 +126,16 @@ import type { AppSettings } from '@shared/types/settings'
@@ -645,7 +645,7 @@ index 82e6f52..110b695 100644
 +  createAndroidBuiltinUpdates,
 +  createAndroidCompletion,
 +  createAndroidNat,
-+  createAndroidWork,
++  createAndroidStats,
 +  createAndroidYtdlp,
 +  forwardAndroidNotifications,
 +} from './android-features'
@@ -664,7 +664,7 @@ index 82e6f52..110b695 100644
      recordSamples: (tasks) => taskInspectorActivityRuntime.recordSamples(tasks),
    })
  
-+  const androidWork = createAndroidWork(eventBus, {
++  const publishStats = createAndroidStats(eventBus, {
 +    getTasks: () => taskManager.getAll(),
 +    getOperations: () => pluginRuntime.operations.activeCount(),
 +  })
@@ -676,7 +676,7 @@ index 82e6f52..110b695 100644
        // flight. Ignore that late sample once shutdown owns the final flush.
        if (acceptingTransferStats) transferStats.record(stats)
 -      eventBus.emit(Events.StatsUpdated, stats)
-+      eventBus.emit(Events.StatsUpdated, { ...stats, ...androidWork() })
++      publishStats(stats)
      },
      handlePolledTasks
    )

@@ -102,11 +102,11 @@ const WORKING = new Set([
 const INSTALL_ENDED = new Set(['idle', 'installed', 'failed', 'cancelled'])
 
 /**
- * Counts what the phone has to stay awake for. That is more than the active
- * downloads of the engine: joining a video with its sound, moving files,
- * plugin jobs and installing a tool take time too.
+ * Adds to the statistics what the phone has to stay awake for. That is more
+ * than the active downloads of the engine: joining a video with its sound,
+ * moving files, plugin jobs and installing a tool take time too.
  */
-export function createAndroidWork(
+export function createAndroidStats(
   eventBus: EventBus,
   deps: { getTasks: () => DownloadTask[]; getOperations: () => number }
 ) {
@@ -121,7 +121,7 @@ export function createAndroidWork(
       else installing.add(event)
     })
   }
-  return () => {
+  const work = () => {
     const tasks = deps.getTasks()
     const working = tasks.filter(
       (task) =>
@@ -135,6 +135,18 @@ export function createAndroidWork(
         .length,
     }
   }
+  let last: { stats: object; busyTasks: number } | undefined
+  const publish = (stats: object) => {
+    const current = work()
+    last = { stats, busyTasks: current.busyTasks }
+    eventBus.emit(Events.StatsUpdated, { ...stats, ...current })
+  }
+  // The engine rests ten seconds between statistics when it has nothing to do.
+  // The phone should hear at once that a task began or that the last one ended.
+  eventBus.on(Events.TaskUpdated, () => {
+    if (last && work().busyTasks !== last.busyTasks) publish(last.stats)
+  })
+  return publish
 }
 
 /** Closes Motrix, not the phone, after all downloads finish. */

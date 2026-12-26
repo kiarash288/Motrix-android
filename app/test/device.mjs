@@ -113,11 +113,12 @@ const server = http.createServer(async (req, res) => {
   const slow = req.url.includes('slow')
   const clip = /^\/clip\/([\w.]+)$/.exec(req.url)?.[1]
   const content = clip ? fs.readFileSync(path.join(clips, clip)) : body
-  const range = !slow && /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '')
+  const ranges = !req.url.includes('slow.bin')
+  const range = ranges && /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '')
   const from = range ? Number(range[1]) : 0
   const part = content.subarray(from, range?.[2] ? Number(range[2]) + 1 : undefined)
   res.writeHead(range ? 206 : 200, {
-    'content-type': TYPES[path.extname(clip ?? '')] ?? 'application/octet-stream', 'content-length': part.length, ...(!slow && { 'accept-ranges': 'bytes' }),
+    'content-type': TYPES[path.extname(clip ?? '')] ?? 'application/octet-stream', 'content-length': part.length, ...(ranges && { 'accept-ranges': 'bytes' }),
     ...(range && { 'content-range': `bytes ${from}-${from + part.length - 1}/${content.length}` }),
   })
   if (req.method === 'HEAD') return res.end()
@@ -164,12 +165,13 @@ const openPage = async () => {
   const drawn = await next.run(() => Boolean(window.MotrixAndroid && document.querySelector('[data-slot="sidebar-wrapper"]')))
   return drawn && !screen().some((node) => node['resource-id'].endsWith('/status')) && next
 }
+const resumed = () => /ResumedActivity[^\n]*? ([\w.]+)\/[\w.$]+/.exec(shell('dumpsys activity activities | grep ResumedActivity'))?.[1]
 const programs = () => shell('ps -A -o ARGS').split('\n').filter((line) => /libnode\.so|libaria2c\.so/.test(line)).length
 const field = (text) => [...document.querySelectorAll('textarea, input')].some((e) => e.value.includes(text))
 const formClosed = () => !document.querySelector('[data-slot="add-task-form-footer"]')
 const back = () => shell('input keyevent KEYCODE_BACK')
-/** Opens the notifications and finds a button in the one that stays while Motrix runs. */
-const notificationButton = async (label) => {
+/** Opens the notifications and finds a button. Without a text to look for, in the one that stays while Motrix runs. */
+const notificationButton = async (label, near = /^(No active downloads|دانلود فعالی نیست|↓ .*|دریافت .*)$/) => {
   shell('cmd statusbar expand-notifications')
   await sleep(1_500)
   return until(`the button ${label}`, async () => {
@@ -177,7 +179,7 @@ const notificationButton = async (label) => {
     const found = nodes.find((node) => label.test(node.text))
     if (found) return found
     // The arrow belongs to the text that follows it. Below other notifications, the text may be out of sight.
-    const text = nodes.findIndex((node) => /^(No active downloads|دانلود فعالی نیست|↓ .*|دریافت .*)$/.test(node.text))
+    const text = nodes.findIndex((node) => near.test(node.text))
     const arrow = nodes.slice(0, Math.max(text, 0)).findLast(button('expand_button'))
     if (arrow) tap(arrow)
     else shell('input swipe 500 1500 500 900 300')
@@ -284,27 +286,37 @@ if (page) {
     await page.until('the light theme', () => !document.documentElement.classList.contains('dark'))
     shot('downloads')
   })
-  await step('phone settings', async () => {
+  if (sdk >= 31) await step('colour of the wallpaper', async () => {
+    await rpc('command', 'updateSettings', { app: { sidebarColor: 'auto' } })
+    await page.until('the colour', () => Boolean(document.documentElement.style.getPropertyValue('--sidebar-hue')))
+    shot('colour')
+    await rpc('command', 'updateSettings', { app: { sidebarColor: 'cyan' } })
+    return page.run(() => document.documentElement.style.getPropertyValue('--system-accent-color'))
+  })
+}
+await step('phone settings', async () => {
+  if (page) {
     await page.run(() => window.motrixAndroid.receive('navigate', { path: '/settings' }))
     await page.until('the card', () => Boolean(document.querySelector('[data-android-card]')))
     shot('settings')
     await page.run(() => document.querySelector('[data-android-card]').click())
-    const lan = await until('the screen', () => screen().find((node) => /other devices|دستگاه‌های دیگر/.test(node.text)))
-    shot('phone-settings')
-    tap(lan)
-    // Ports 18700 (490C) and 16801 (41A1) open to the network after the restart.
-    const sockets = () => shell('cat /proc/net/tcp /proc/net/tcp6')
-    await until('access from other devices', () => /\b0+:490C .* 0A /.test(sockets()) && /\b0+:41A1 .* 0A /.test(sockets()))
-    shot('phone-settings-lan')
-    const address = await until('the address', () => /http:\/\/[\d.]+:18700/.exec(screen().map((node) => node.text).join('\n'))?.[0])
-    tap(screen().find((node) => /^(Start when the phone starts|اجرا هنگام روشن شدن گوشی)$/.test(node.text)))
-    tap(lan)
-    await until('no access', () => /0100007F:490C .* 0A /.test(sockets()) && !/\b0+:(490C|41A1) .* 0A /.test(sockets()))
-    back()
-    page = await until('the page', openPage)
-    return address
-  })
-}
+  } else shell(`su 0 am start -n ${APP}/.PhoneSettingsActivity`)
+  const lan = await until('the screen', () => screen().find((node) => /other devices|دستگاه‌های دیگر/.test(node.text)))
+  shot('phone-settings')
+  tap(lan)
+  // Ports 18700 (490C) and 16801 (41A1) open to the network after the restart.
+  const sockets = () => shell('cat /proc/net/tcp /proc/net/tcp6')
+  await until('access from other devices', () => /\b0+:490C .* 0A /.test(sockets()) && /\b0+:41A1 .* 0A /.test(sockets()))
+  shot('phone-settings-lan')
+  const address = await until('the address', () => /http:\/\/[\d.]+:18700/.exec(screen().map((node) => node.text).join('\n'))?.[0])
+  tap(screen().find((node) => /^(Start when the phone starts|اجرا هنگام روشن شدن گوشی)$/.test(node.text)))
+  tap(lan)
+  await until('no access', () => /0100007F:490C .* 0A /.test(sockets()) && !/\b0+:(490C|41A1) .* 0A /.test(sockets()))
+  back()
+  if (page) page = await until('the page', openPage)
+  else await until('the engine', engineReady)
+  return address
+})
 await step('downloads continue in the background', async () => {
   await rpc('command', 'createTask', { type: 'http', uris: [`${web}/slow.bin`], saveDir: '/storage/emulated/0/Download/Motrix' })
   shell('input keyevent KEYCODE_HOME')
@@ -314,10 +326,11 @@ await step('downloads continue in the background', async () => {
   shot('speed')
   shell('cmd statusbar collapse')
   await finished('slow.bin')
-  await until('the phone may sleep again', () => !/PARTIAL_WAKE_LOCK\s+'motrix:downloads'/.test(shell('dumpsys power')), 10_000)
+  // Motrix hears every ten seconds that nothing is left to do.
+  await until('the phone may sleep again', () => !/PARTIAL_WAKE_LOCK\s+'motrix:downloads'/.test(shell('dumpsys power')), 20_000)
 })
 await step('buttons of the notification', async () => {
-  const { taskId } = await rpc('command', 'createTask', { type: 'http', uris: [`${web}/slower.bin`], saveDir: '/storage/emulated/0/Download/Motrix' })
+  const { taskId } = await rpc('command', 'createTask', { type: 'http', uris: [`${web}/slower.bin`], connections: 1, saveDir: '/storage/emulated/0/Download/Motrix' })
   const becomes = (status) => until(status, async () => (await rpc('query', 'getTaskDetail', taskId)).status === status, 20_000)
   await becomes('downloading')
   tap(await notificationButton(/^(Pause all|توقف همه)$/i))
@@ -335,30 +348,29 @@ await step('buttons of the notification', async () => {
   await rpc('command', 'removeTask', { taskId, deleteWithFiles: true })
 })
 await step('opens a finished file and its folder in other apps', async () => {
-  await rpc('command', 'createTask', { type: 'http', uris: [`${web}/clip/video.mp4`], saveDir: '/storage/emulated/0/Download/Motrix' })
-  const { id } = await finished('video.mp4')
-  if (!page) return 'not tried without the page'
-  const apps = []
-  for (const command of ['openTaskFile', 'revealInFolder']) {
-    launch()
-    page = await until('the page', openPage)
-    // What the buttons "Open file" and "Open folder" in the page do.
-    const answer = await page.run(async (name, taskId) => {
-      const response = await fetch(`/rpc/command/${encodeURIComponent(`command:${name}`)}`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ args: [{ taskId }] }),
-      })
-      return `${response.status} ${await response.text()}`
-    }, command, id)
-    expect(/^200/.test(answer) && !answer.includes('false'), `${command}: ${answer}`)
-    apps.push(await until('the other app', () => {
-      const name = /ResumedActivity[^\n]*? ([\w.]+)\/[\w.$]+/.exec(shell('dumpsys activity activities | grep ResumedActivity'))?.[1]
-      return name !== APP && name
-    }))
+  const other = async (name) => {
+    const app = await until('the other app', () => resumed() !== APP && resumed())
     await sleep(1_500)
-    shot(command)
+    shot(name)
+    launch()
+    await until('Motrix', () => resumed() === APP)
+    return app
   }
   launch()
-  page = await until('the page', openPage)
+  await rpc('command', 'createTask', { type: 'http', uris: [`${web}/clip/video.mp4`], saveDir: '/storage/emulated/0/Download/Motrix' })
+  const { id } = await finished('video.mp4')
+  tap(await notificationButton(/^(open file|باز کردن فایل)$/i, /video\.mp4/))
+  const apps = [await other('open-file')]
+  if (page) {
+    page = await until('the page', openPage)
+    // What the button "Open folder" in the page does.
+    const answer = await page.run(async (taskId) => (await fetch('/rpc/command/command%3ArevealInFolder', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ args: [{ taskId }] }),
+    })).text(), id)
+    expect(JSON.parse(answer).targetExists, answer)
+    apps.push(await other('open-folder'))
+    page = await until('the page', openPage)
+  }
   return apps.join(', ')
 })
 await step('tracker lists and a plugin from the store', async () => {
@@ -418,9 +430,7 @@ await step('starts and stops with the quick settings tile', async () => {
   shell(`cmd statusbar remove-tile ${tile}`)
 })
 await step('starts with the phone', async () => {
-  const boot = () => shell(`su 0 am broadcast -a android.intent.action.BOOT_COMPLETED -p ${APP}`)
-  if (!page) return 'without the page'
-  boot()
+  shell(`su 0 am broadcast -a android.intent.action.BOOT_COMPLETED -p ${APP}`)
   await until('all programs start', () => programs() >= 2, 30_000)
 })
 await step('closes itself in the background, and comes back', async () => {

@@ -282,9 +282,9 @@ try {
     const done = await add(url)
     check(`download ${round} finishes`, saved(done), `${path.basename(done.finalPath ?? '')} ${done.errorMessage ?? ''}`)
   }
-  // The phone may sleep again when nothing is left to do.
+  // The phone may sleep again as soon as nothing is left to do.
   const busy = () => hear('event:statsUpdated').map((stats) => stats.busyTasks)
-  await until('rest', async () => busy().at(-1) === 0)
+  await until('rest', async () => busy().at(-1) === 0, 3000)
   check('tells the phone when to stay awake', busy().some((count) => count > 0))
   const before = await rpc('query', 'getSettings')
   await rpc('command', 'updateSettings', { engine: { dnsMode: 'engine' }, app: { checkForUpdatesOnLaunch: false } })
