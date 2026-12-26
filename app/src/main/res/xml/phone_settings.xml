@@ -7,6 +7,7 @@
         <Preference android:key="battery" android:title="@string/battery_title" />
     </PreferenceCategory>
     <PreferenceCategory android:title="@string/group_network">
+        <SwitchPreference android:key="wifi_only" android:defaultValue="false" android:title="@string/wifi_title" android:summary="@string/wifi_summary" />
         <SwitchPreference android:key="lan_access" android:defaultValue="false" android:title="@string/lan_title" />
         <Preference android:key="password" android:title="@string/password_title" />
     </PreferenceCategory>

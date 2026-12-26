@@ -172,14 +172,49 @@ const limits = async () => {
   // At 2 MB/s the file takes 4.5 seconds.
   check('speed limits', applied.join() === `${4 << 20},${2 << 20},0` && saved(done) && seconds > 3, `${seconds.toFixed(1)} s`)
 }
+// No network for a while, with one download in the middle and one that has just failed.
+const offline = async () => {
+  const network = fs.readFileSync(env.MOTRIX_ANDROID_NETWORK_FILE)
+  const other = http.createServer(files.listeners('request')[0])
+  const open = (port) => new Promise((r) => other.listen(port, '127.0.0.1', () => r(other.address().port)))
+  const port = await open(0)
+  other.close()
+  const before = sent
+  const ids = []
+  for (const at of [`${files.address().port}/slow/sample-running.bin`, `${port}/sample-failed.bin`]) {
+    ids.push((await rpc('command', 'createTask', { type: 'http', uris: [`http://files.test:${at}`], saveDir })).taskId)
+  }
+  const tasks = () => Promise.all(ids.map((id) => rpc('query', 'getTaskDetail', id)))
+  const reach = (states) => until(states, async () => (await tasks()).map((task) => task.status).join() === states)
+  await reach('downloading,error')
+  await until('half of the file', async () => sent - before > body.length / 2)
+  const wait = async (reason, state) => {
+    fs.writeFileSync(env.MOTRIX_ANDROID_NETWORK_FILE, JSON.stringify(state))
+    await until(`both wait for ${reason}`, async () => {
+      const { offlineTasks, waitsFor } = await rpc('query', 'getStats')
+      return waitsFor === reason && ids.every((id) => offlineTasks.includes(id))
+    })
+  }
+  await wait('wifi', { ...JSON.parse(network), hold: true }) // Mobile data, and the user wants Wi-Fi.
+  await reach('paused,error')
+  await wait('internet', {})
+  await open(port)
+  fs.writeFileSync(env.MOTRIX_ANDROID_NETWORK_FILE, network)
+  await reach('completed,completed')
+  const complaint = await until('word of the failure', async () => hear('event:androidNotification').find((notice) => notice.taskId === ids[1] && notice.kind === 'task-error'))
+  check('downloads go on with the next network', (await tasks()).every(saved) && !complaint.show && hear('event:androidConnectionLost').length > 0,
+    `${((sent - before) / body.length).toFixed(2)} times the file`)
+  other.close()
+}
 // Android ends an app without a warning when it needs the memory.
 const killed = async () => {
+  const before = sent
   const { taskId } = await rpc('command', 'createTask', { type: 'http', uris: [`http://files.test:${files.address().port}/slow/sample-killed.bin`], saveDir })
-  await until('half of the file', async () => sent > body.length / 2)
+  await until('half of the file', async () => sent - before > body.length / 2)
   process.kill(-server.pid, 'SIGKILL')
   await exited
   const again = await start()
-  check('a download survives the end of the app', saved(await finished(taskId)), `${again}, ${(sent / body.length).toFixed(2)} times the file`)
+  check('a download survives the end of the app', saved(await finished(taskId)), `${again}, ${((sent - before) / body.length).toFixed(2)} times the file`)
 }
 // A small swarm on this computer: a tracker, and the same engine as the seeder. Motrix makes the torrent.
 const torrents = async () => {
@@ -306,6 +341,7 @@ try {
   check('built-in plugins can be updated', Boolean(update.networkError) || /builtin_(entry_missing|not_newer)/.test(update), JSON.stringify(update))
   if (!emulated) {
     await limits()
+    await offline()
     await torrents()
     await killed()
   }

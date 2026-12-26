@@ -44,12 +44,7 @@
       // A session ends after a week. The app knows the password.
       if (signedIn && !status.authed) native.signIn()
       signedIn = status.authed
-      // Shows "Open file" and "Open folder", which the page hides on servers.
-      return json({
-        ...status,
-        canLogout: false,
-        nasCapabilities: { settings: false, torrentPicker: false, clientGateway: false, ...status.nasCapabilities, fileActions: true },
-      })
+      return json({ ...status, canLogout: false })
     }
     return response
   }
@@ -97,12 +92,19 @@
       const layers = document.querySelectorAll(
         '[role="dialog"]:not([hidden]), [role="alertdialog"]:not([hidden]), [role="menu"], [role="listbox"]'
       )
-      const layer = [...layers].filter((e) => e.getClientRects().length > 0).pop()
-      if (layer) {
-        const target = layer.contains(document.activeElement) ? document.activeElement : layer
+      // Messages at the top of the screen are dialogs too, but go away by themselves.
+      const layer = [...layers].filter((e) => e.getClientRects().length > 0 && !e.closest('[aria-live]')).pop()
+      const list = document.querySelector('[data-downloads-grid]')
+      const selection = list?.querySelector('[role="columnheader"] [role="checkbox"]:not([aria-checked="false"])')
+      if (layer || selection) {
+        const focused = document.activeElement
+        const target = layer ? (layer.contains(focused) ? focused : layer) : list
         target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }))
         return true
       }
+      // The first button leaves the settings of the dashboard without a change.
+      const cancel = document.querySelector('[data-slot="dashboard-configure-toolbar"] button')
+      if (cancel) return cancel.click(), true
       if (location.hash && location.hash !== '#/') {
         if (events) emit('event:navigateTo', '/')
         else location.hash = '#/'

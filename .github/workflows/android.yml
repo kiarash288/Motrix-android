@@ -34,6 +34,8 @@ jobs:
           rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
           pip install --break-system-packages ziglang==0.13.0
           node runtime/build.mjs arm64-v8a x86_64
+      - name: Test the changes to Motrix
+        run: cd runtime/.cache/motrix-*/ && npx vitest run $(git diff --name-only -- '*.test.ts' '*.test.tsx')
       - name: Build the app
         run: ./gradlew --no-daemon assembleDebug assembleRelease
       # A cache reaches the next jobs, and unlike an artifact nobody else.
@@ -50,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: [26, 30, 36]
+        api: [26, 30, 36, 37.2]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

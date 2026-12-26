@@ -12,6 +12,7 @@ class Prefs(context: Context) {
 
     val startOnBoot get() = store.getBoolean(START_ON_BOOT, false)
     val closeWhenIdle get() = store.getBoolean("close_when_idle", true)
+    val wifiOnly get() = store.getBoolean(WIFI_ONLY, false)
     val lanAccess get() = store.getBoolean(LAN_ACCESS, false)
 
     var noticeAccepted: Boolean
@@ -32,6 +33,7 @@ class Prefs(context: Context) {
 
     companion object {
         const val START_ON_BOOT = "start_on_boot"
+        const val WIFI_ONLY = "wifi_only"
         const val LAN_ACCESS = "lan_access"
     }
 }

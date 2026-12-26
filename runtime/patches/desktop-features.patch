@@ -1,13 +1,266 @@
+diff --git a/scripts/vite-app-locales.ts b/scripts/vite-app-locales.ts
+index 56141ba..363f366 100644
+--- a/scripts/vite-app-locales.ts
++++ b/scripts/vite-app-locales.ts
+@@ -21,16 +21,17 @@ export function appLocaleProjection(
+         | Record<string, unknown>
+         | undefined
+       const media = integration?.media as Record<string, unknown> | undefined
+-      if (host !== 'renderer.web') delete integration?.fnos
++      // The app on the phone also shows what upstream has on a computer only.
++      if (host === 'renderer.web')
++        return { code: JSON.stringify(catalog), map: null }
++      delete integration?.fnos
+       // Media settings save feedback describes a different host action in each UI.
+       if (host === 'renderer') {
+         delete media?.restartHint
+         // Electron localizes the unavailable media pipeline at the IPC boundary.
+         delete media?.pipelineUnavailable
+       }
+-      if (host === 'renderer.web') delete media?.desktopSavedHint
+       if (host === 'renderer') delete picker?.installServerTool
+-      if (host === 'renderer.web') delete picker?.installTool
+       if (host === 'renderer') {
+         // The desktop shell sends the localized extraction failure over IPC.
+         const errors = catalog.errors as
+@@ -42,22 +43,6 @@ export function appLocaleProjection(
+       }
+       if (host === 'renderer')
+         return { code: JSON.stringify(catalog), map: null }
+-      if (host === 'renderer.web') {
+-        const tool = media?.ytdlp as Record<string, unknown> | undefined
+-        if (tool)
+-          for (const key of [
+-            'description',
+-            'refresh',
+-            'pendingPath',
+-            'binaryPath',
+-            'binaryPathDesc',
+-            'binaryPathPlaceholder',
+-            'manual',
+-            'pythonUnavailable',
+-          ])
+-            delete tool[key]
+-        return { code: JSON.stringify(catalog), map: null }
+-      }
+       // Tool controls are rendered in the UI; the host retains extraction errors.
+       if (media) delete media.ytdlp
+       const task = catalog.task as Record<string, unknown> | undefined
+diff --git a/src/core/download/android-network.ts b/src/core/download/android-network.ts
+new file mode 100644
+index 0000000..5dec4b9
+--- /dev/null
++++ b/src/core/download/android-network.ts
+@@ -0,0 +1,49 @@
++import { readFileSync } from 'node:fs'
++import type { SystemProxyResult } from '@shared/types/system-proxy'
++
++/** What the Android app writes down about the active network. */
++export interface AndroidNetwork {
++  /** Missing while the phone has no network. */
++  interfaces?: object
++  /** `no` when Android reached the internet through this network before. */
++  internet?: 'yes' | 'no'
++  /** Mobile data, although the user only wants downloads over Wi-Fi. */
++  hold?: boolean
++  /** Missing on mobile data, where there is no router to ask. */
++  route?: { gateway: string; address: string }
++  proxy?: SystemProxyResult
++}
++
++export const ANDROID_NETWORK_FILE = process.env.MOTRIX_ANDROID_NETWORK_FILE
++
++export function readAndroidNetwork(): AndroidNetwork {
++  try {
++    return JSON.parse(readFileSync(ANDROID_NETWORK_FILE ?? '', 'utf8'))
++  } catch {
++    // Nothing is known, so do not keep anyone waiting.
++    return { interfaces: {} }
++  }
++}
++
++/** Whether downloads may run now. */
++export const isAndroidOnline = ({ interfaces, hold }: AndroidNetwork) =>
++  Boolean(interfaces && !hold)
++
++/**
++ * Without a network every connection of a phone fails at once. Gives the
++ * phone a moment to notice that, and then waits for the next network. Returns
++ * whether there was none.
++ */
++export async function awaitAndroidNetwork(
++  pause: number,
++  isWanted: () => boolean
++): Promise<boolean> {
++  if (!ANDROID_NETWORK_FILE) return false
++  const end = Date.now() + pause
++  for (let wasOffline = false; ; ) {
++    const online = isAndroidOnline(readAndroidNetwork())
++    if (!online) wasOffline = true
++    if (!isWanted() || (online && Date.now() >= end)) return wasOffline
++    await new Promise((resolve) => setTimeout(resolve, 500))
++  }
++}
+diff --git a/src/core/download/segment-downloader.test.ts b/src/core/download/segment-downloader.test.ts
+index 51f88f4..9303f93 100644
+--- a/src/core/download/segment-downloader.test.ts
++++ b/src/core/download/segment-downloader.test.ts
+@@ -197,6 +197,29 @@ describe('SegmentDownloader', () => {
+     await run
+   })
+ 
++  it('notices the end of a segment that arrives together with its gid', async () => {
++    const fake: ReturnType<typeof makeFakeAria2> = makeFakeAria2({
++      addUriDelay: async (gid) => {
++        if (gid === 'gid1') fake.fireError(gid)
++        else fake.fireComplete(gid)
++      },
++    })
++    const dl = new SegmentDownloader({
++      aria2: fake.aria2,
++      tmpDir: TMP,
++      pollScheduler: neverSchedule,
++    })
++    const { partPaths } = await dl.run(
++      makePlan({
++        segments: [{ url: 'https://cdn/1' }, { url: 'https://cdn/2' }],
++      }),
++      {},
++      () => {}
++    )
++    expect(partPaths).toHaveLength(2)
++    expect(fake.addUriCalls).toHaveLength(3)
++  })
++
+   it('serializes polls and discards a response for a job completed during the request', async () => {
+     const fake = makeFakeAria2()
+     const clock = makeManualScheduler()
+diff --git a/src/core/download/segment-downloader.ts b/src/core/download/segment-downloader.ts
+index 40a790c..ade45bb 100644
+--- a/src/core/download/segment-downloader.ts
++++ b/src/core/download/segment-downloader.ts
+@@ -6,6 +6,7 @@ import type {
+ } from '@core/media/segment-plan'
+ import { assertValidHttpHeader } from '@shared/lib/http-header-validation'
+ import { segmentFraction } from '@shared/utils/media-progress'
++import { awaitAndroidNetwork } from './android-network'
+ 
+ // ---------------------------------------------------------------------------
+ // Public interface — narrow aria2 client (injected by T15 adapter)
+@@ -116,6 +117,8 @@ const MAX_TRIES = 5
+ const RETRY_WAIT = 3
+ /** How many times we re-submit a failed segment ourselves (on top of aria2's MAX_TRIES). */
+ const MAX_SELF_RETRIES = 3
++/** Pauses before them on a phone, whose network comes and goes. */
++const ANDROID_PAUSES = [2_000, 10_000, 30_000]
+ const PAD = 6 // e.g. "000042.seg"
+ /** Byte-progress poll cadence — one tellStatus RPC per active gid per tick. */
+ const DEFAULT_POLL_INTERVAL_MS = 700
+@@ -354,10 +357,17 @@ export class SegmentDownloader {
+           resolve(buildResult())
+         }
+ 
+-        // Register callbacks once
+-        this.aria2.onComplete((gid) => {
++        // A busy phone reads the answer to addUri and the end of a small
++        // segment at once. The end then arrives before the segment is known.
++        let adding = 0
++        const early = new Map<string, (gid: string) => void>()
++
++        const onComplete = (gid: string) => {
+           const job = this.activeJobs.get(gid)
+-          if (!job) return
++          if (!job) {
++            if (adding > 0) early.set(gid, onComplete)
++            return
++          }
+           this.activeJobs.delete(gid)
+           this.activeGids.delete(gid)
+           this.settlingGids.add(gid)
+@@ -395,11 +405,14 @@ export class SegmentDownloader {
+             resolveWhenDone()
+           })().catch((err: Error) => fail(err))
+           this.trackOperation(operation)
+-        })
++        }
+ 
+-        this.aria2.onError((gid) => {
++        const onError = (gid: string) => {
+           const job = this.activeJobs.get(gid)
+-          if (!job) return
++          if (!job) {
++            if (adding > 0) early.set(gid, onError)
++            return
++          }
+           this.activeJobs.delete(gid)
+           this.activeGids.delete(gid)
+           this.settlingGids.add(gid)
+@@ -416,6 +429,12 @@ export class SegmentDownloader {
+           const operation = (async () => {
+             await this.purgeResult(gid)
+             this.settlingGids.delete(gid)
++            const pause = ANDROID_PAUSES[MAX_SELF_RETRIES - job.retriesLeft]
++            if (
++              pause &&
++              (await awaitAndroidNetwork(pause, () => !this.cancelled))
++            )
++              job.retriesLeft = MAX_SELF_RETRIES
+             running--
+ 
+             if (this.cancelled) return
+@@ -431,7 +450,11 @@ export class SegmentDownloader {
+             }
+           })().catch((err: Error) => fail(err))
+           this.trackOperation(operation)
+-        })
++        }
++
++        // Register callbacks once
++        this.aria2.onComplete(onComplete)
++        this.aria2.onError(onError)
+ 
+         // ── Byte poll ────────────────────────────────────────────────────
+         // Refresh the live-byte cache for every in-flight gid, then report.
+@@ -499,6 +522,7 @@ export class SegmentDownloader {
+           const partHeaders = buildHeaders(job.part, headers)
+           const operation = (async () => {
+             let gid: string
++            adding++
+             try {
+               gid = await this.aria2.addUri([job.part.url], {
+                 ...(taskProxy ? { taskProxy } : {}),
+@@ -512,7 +536,12 @@ export class SegmentDownloader {
+               running--
+               if (!this.cancelled) fail(err as Error)
+               return
++            } finally {
++              adding--
+             }
++            const onEarlyEnd = early.get(gid)
++            early.delete(gid)
++            if (adding === 0) early.clear()
+ 
+             if (this.cancelled) {
+               running--
+@@ -521,6 +550,7 @@ export class SegmentDownloader {
+             }
+             this.activeJobs.set(gid, job)
+             this.activeGids.add(gid)
++            onEarlyEnd?.(gid)
+           })().catch((err: Error) => {
+             // At this point addUri succeeded and cancellation owns the gid.
+             // Keep run() cancelled; cancel() drains this rejected operation and
 diff --git a/src/core/ffmpeg/verified-install.ts b/src/core/ffmpeg/verified-install.ts
-index d185685..a830469 100644
+index d185685..92d40b9 100644
 --- a/src/core/ffmpeg/verified-install.ts
 +++ b/src/core/ffmpeg/verified-install.ts
-@@ -656,6 +656,25 @@ async function extractVerifiedTar(
+@@ -656,6 +656,26 @@ async function extractVerifiedTar(
    }
  }
  
-+/** GitHub's API answers 60 requests an hour for each address, and phones share
-+ * theirs. The website names the latest release too; the signature still decides. */
++/** GitHub's API answers 60 requests an hour for each address, phones share theirs,
++ * and some networks do not reach it. The website names the latest release too;
++ * the signature still decides. */
 +async function latestTagFromWebsite(
 +  fetcher: typeof fetch,
 +  signal: AbortSignal
@@ -28,7 +281,7 @@ index d185685..a830469 100644
  /** Both new installs and legacy discovery require an immutable, signed release. */
  async function fetchVerifiedFfmpegRelease(
    arch: 'x64' | 'arm64',
-@@ -665,6 +684,7 @@ async function fetchVerifiedFfmpegRelease(
+@@ -665,6 +685,7 @@ async function fetchVerifiedFfmpegRelease(
    onMetadata?: (version: string, phase: 'metadata' | 'verifying') => void,
    release?: z.infer<typeof releaseApiSchema>
  ) {
@@ -36,7 +289,7 @@ index d185685..a830469 100644
    const latestRaw =
      release ??
      JSON.parse(
-@@ -674,7 +694,7 @@ async function fetchVerifiedFfmpegRelease(
+@@ -674,7 +695,7 @@ async function fetchVerifiedFfmpegRelease(
            1024 * 1024,
            fetcher,
            signal
@@ -45,13 +298,13 @@ index d185685..a830469 100644
            if (
              error instanceof FfmpegDownloadUnavailableError &&
              error.status === 404 &&
-@@ -686,15 +706,22 @@ async function fetchVerifiedFfmpegRelease(
+@@ -686,15 +707,22 @@ async function fetchVerifiedFfmpegRelease(
                'No formal FFmpeg release'
              )
            }
 +          if (
 +            error instanceof FfmpegDownloadUnavailableError &&
-+            (error.status === 403 || error.status === 429)
++            !signal.aborted
 +          )
 +            websiteTag = await latestTagFromWebsite(fetcher, signal)
 +          if (websiteTag) return Buffer.from('null')
@@ -71,7 +324,7 @@ index d185685..a830469 100644
    ) {
      throw new AppError(
        ErrorCode.FfmpegReleaseUnavailable,
-@@ -703,7 +730,7 @@ async function fetchVerifiedFfmpegRelease(
+@@ -703,7 +731,7 @@ async function fetchVerifiedFfmpegRelease(
    }
    const latest = parsed.data
    const version = ffmpegReleaseVersionSchema.parse(
@@ -80,7 +333,7 @@ index d185685..a830469 100644
    )
    const tag = `v${version}`
    const base = releaseBase(version)
-@@ -722,6 +749,7 @@ async function fetchVerifiedFfmpegRelease(
+@@ -722,6 +750,7 @@ async function fetchVerifiedFfmpegRelease(
    )
    onMetadata?.(version, 'verifying')
    const verified = verifyFfmpegRelease(raw, sig, arch, tag, platform)
@@ -88,6 +341,223 @@ index d185685..a830469 100644
    const assetNames = new Set(latest.assets.map((asset) => asset.name))
    if (
      assetNames.size !== latest.assets.length ||
+@@ -990,7 +1019,7 @@ export async function installVerifiedFfmpeg(options: {
+   }
+   const signal = AbortSignal.any([
+     cancellation.signal,
+-    AbortSignal.timeout(10 * 60 * 1000),
++    AbortSignal.timeout(30 * 60 * 1000),
+   ])
+   const fetcher = options.fetcher ?? fetch
+   let staging: string | undefined
+diff --git a/src/core/media/media-tool-fetch.test.ts b/src/core/media/media-tool-fetch.test.ts
+index b21f0c6..9641e87 100644
+--- a/src/core/media/media-tool-fetch.test.ts
++++ b/src/core/media/media-tool-fetch.test.ts
+@@ -174,4 +174,67 @@ describe('media tool installation proxy', () => {
+     await pending
+     await vi.waitFor(() => expect(network.sockets.size).toBe(0))
+   })
++
++  it('goes on where a lost connection broke off', async () => {
++    const asset = Buffer.from(Array.from({ length: 90_000 }, (_, i) => i % 251))
++    const ranges: (string | undefined)[] = []
++    const origin = await network.listen(
++      createServer((req, res) => {
++        const from = Number(/^bytes=(\d+)-$/.exec(req.headers.range ?? '')?.[1])
++        ranges.push(req.headers.range)
++        // No answer at all, then two answers that break off after 30 kB.
++        if (ranges.length === 1) return res.destroy()
++        res.writeHead(from ? 206 : 200, {
++          'content-length': asset.length - (from || 0),
++          ...(from && {
++            'content-range': `bytes ${from}-${asset.length - 1}/${asset.length}`,
++          }),
++        })
++        if (ranges.length === 4) return res.end(asset.subarray(from))
++        res.write(asset.subarray(from || 0, (from || 0) + 30_000), () =>
++          setTimeout(() => res.destroy(), 50)
++        )
++      })
++    )
++    const received = await withMediaToolFetch(
++      proxySettingsSchema.parse({}),
++      async (fetcher) => {
++        const response = await fetcher(
++          `http://127.0.0.1:${origin}/asset`,
++          releaseRequest
++        )
++        expect(response.status).toBe(200)
++        return Buffer.from(await response.arrayBuffer())
++      }
++    )
++    expect(received.equals(asset)).toBe(true)
++    expect(ranges).toEqual([
++      undefined,
++      undefined,
++      'bytes=30000-',
++      'bytes=60000-',
++    ])
++  }, 15_000)
++
++  it('stops when the rest of an answer cannot be asked for', async () => {
++    let requests = 0
++    const origin = await network.listen(
++      createServer((_req, res) => {
++        requests += 1
++        res.writeHead(200, {
++          'content-length': 100,
++          'content-encoding': 'gzip',
++        })
++        res.write('part', () => setTimeout(() => res.destroy(), 50))
++      })
++    )
++    await expect(
++      withMediaToolFetch(proxySettingsSchema.parse({}), async (fetcher) =>
++        (
++          await fetcher(`http://127.0.0.1:${origin}/asset`, releaseRequest)
++        ).arrayBuffer()
++      )
++    ).rejects.toThrow()
++    expect(requests).toBe(1)
++  })
+ })
+diff --git a/src/core/media/media-tool-fetch.ts b/src/core/media/media-tool-fetch.ts
+index ae270c9..3e8d6da 100644
+--- a/src/core/media/media-tool-fetch.ts
++++ b/src/core/media/media-tool-fetch.ts
+@@ -1,8 +1,97 @@
++import { ReadableStream as NodeStream } from 'node:stream/web'
++import { setTimeout as pause } from 'node:timers/promises'
++import { getLogger } from '@core/logger'
+ import { decideAria2ProxyRoute } from '@core/proxy/aria2-proxy-routing'
+ import { ProxyDispatchers } from '@core/proxy/proxy-dispatchers'
+ import { proxyToUrl } from '@core/proxy/serializers'
+ import type { ProxySettings } from '@shared/types/settings'
+-import { fetch as undiciFetch } from 'undici'
++import { type Dispatcher, fetch as undiciFetch } from 'undici'
++
++const log = getLogger('media-tools')
++
++/** A phone loses its connection for a moment, or moves to another network. */
++const PAUSES = [1_000, 3_000, 10_000, 20_000, 30_000]
++const SILENCE = 30_000
++
++/** Asks again when no answer comes, and for the rest when an answer breaks off. */
++async function persistentGet(
++  target: URL,
++  signal: AbortSignal | null | undefined,
++  route: Dispatcher
++): Promise<Response> {
++  const dispatcher = route.compose(
++    (dispatch) => (options, handler) =>
++      dispatch(
++        { ...options, headersTimeout: SILENCE, bodyTimeout: SILENCE },
++        handler
++      )
++  )
++  let received = 0
++  let failures = 0
++  const get = async () => {
++    const response = await undiciFetch(target, {
++      method: 'GET',
++      redirect: 'manual',
++      credentials: 'omit',
++      signal,
++      dispatcher,
++      headers: received > 0 ? { range: `bytes=${received}-` } : {},
++    })
++    if (response.status >= 400) {
++      log.warn({ host: target.host, status: response.status }, 'refused')
++    }
++    const range = response.headers.get('content-range')
++    if (
++      response.status >= 500 ||
++      (received > 0 && !range?.startsWith(`bytes ${received}-`))
++    ) {
++      await response.body?.cancel().catch(() => {})
++      throw new Error(`The release server answered ${response.status}`)
++    }
++    return response
++  }
++  const persist = async (failure?: unknown): ReturnType<typeof get> => {
++    for (let error = failure; ; ) {
++      if (error) {
++        const reason = String((error as Error).cause ?? error)
++        log.warn({ host: target.host, received, failures, reason }, 'broke off')
++        // Without any answer, the person should soon hear that it does not work.
++        const pauses = received > 0 ? PAUSES : PAUSES.slice(0, 2)
++        if (signal?.aborted || failures >= pauses.length) throw error
++        await pause(pauses[failures++], undefined, {
++          signal: signal ?? undefined,
++        })
++      }
++      try {
++        return await get()
++      } catch (next) {
++        error = next
++      }
++    }
++  }
++  const first = await persist()
++  async function* content() {
++    for (let { body } = first; body; ) {
++      try {
++        for await (const chunk of body) {
++          received += chunk.length
++          failures = 0
++          yield chunk as Uint8Array
++        }
++        return
++      } catch (error) {
++        // Positions in a compressed answer are not positions in the file.
++        if (first.headers.has('content-encoding')) throw error
++        body = (await persist(error)).body
++      }
++    }
++  }
++  const body = first.status === 200 ? NodeStream.from(content()) : first.body
++  return new Response(body as ReadableStream<Uint8Array> | null, {
++    status: first.status,
++    headers: Object.fromEntries(first.headers),
++  })
++}
+ 
+ /** All hops of one install share the saved application-update proxy and its credentials. */
+ export async function withMediaToolFetch<T>(
+@@ -43,18 +132,8 @@ export async function withMediaToolFetch<T>(
+         route === 'proxy' && endpoint
+           ? dispatchers.forProxy(endpoint, target)
+           : dispatchers.direct
+-      const response = await undiciFetch(target, {
+-        method: 'GET',
+-        redirect: 'manual',
+-        credentials: 'omit',
+-        signal: init.signal,
+-        dispatcher,
+-      })
+       // The release downloader validates each redirect and reads a size-bounded body.
+-      return new Response(response.body as ReadableStream<Uint8Array> | null, {
+-        status: response.status,
+-        headers: Object.fromEntries(response.headers),
+-      })
++      return persistentGet(target, init.signal, dispatcher)
+     })
+   } finally {
+     await dispatchers.destroy()
+diff --git a/src/core/media/ytdlp/managed-ytdlp.ts b/src/core/media/ytdlp/managed-ytdlp.ts
+index 2835167..b3efa18 100644
+--- a/src/core/media/ytdlp/managed-ytdlp.ts
++++ b/src/core/media/ytdlp/managed-ytdlp.ts
+@@ -174,7 +174,7 @@ export class ManagedYtdlp {
+       this.publish({ phase: 'failed', error: 'unsupported' })
+       return { ...this.state }
+     }
+-    const signal = AbortSignal.any([cancel, AbortSignal.timeout(180_000)])
++    const signal = AbortSignal.any([cancel, AbortSignal.timeout(30 * 60_000)])
+     let stage: string | undefined
+     let failure: Failure = 'install'
+     try {
 diff --git a/src/core/plugin/operations/operation-handlers.ts b/src/core/plugin/operations/operation-handlers.ts
 index 01184bc..b4db834 100644
 --- a/src/core/plugin/operations/operation-handlers.ts
@@ -125,6 +595,23 @@ index 0b1e204..842c230 100644
    catalog(): OperationDescriptor[] {
      return this.deps.registry.list().flatMap((item) => {
        const plugin = this.deps.registry.get(item.id)
+diff --git a/src/core/task/actions/re-add-task.ts b/src/core/task/actions/re-add-task.ts
+index 6b6af8b..dc4154f 100644
+--- a/src/core/task/actions/re-add-task.ts
++++ b/src/core/task/actions/re-add-task.ts
+@@ -742,4 +742,12 @@ async function reAddTaskUnderMutation(
+     )
+     throw error
+   }
++  // The engine saves failed downloads too, and would bring the old one back as
++  // a second task after its next start.
++  await deps.adapter.removeDownloadResult(task.engineTaskId).catch((error) => {
++    deps.log.warn(
++      { error: String(error), taskId, engineTaskId: task.engineTaskId },
++      'reAddTask: failed to remove the replaced engine result'
++    )
++  })
+ }
 diff --git a/src/core/torrent/magnet-follow-reconciler.ts b/src/core/torrent/magnet-follow-reconciler.ts
 index f590c54..8b56ec0 100644
 --- a/src/core/torrent/magnet-follow-reconciler.ts
@@ -149,10 +636,18 @@ index f590c54..8b56ec0 100644
      if (!nextGid) continue
      if (deps.taskManager.isEngineTaskIdRetired(raw.gid)) {
 diff --git a/src/renderer/app-root.tsx b/src/renderer/app-root.tsx
-index b358461..831db49 100644
+index b358461..2d36a51 100644
 --- a/src/renderer/app-root.tsx
 +++ b/src/renderer/app-root.tsx
-@@ -92,7 +92,9 @@ function Root({
+@@ -5,6 +5,7 @@ import { OperatorUnlockGate } from '@renderer/components/operator-unlock-gate'
+ import { ReducedMotionSync } from '@renderer/components/reduced-motion-sync'
+ import { ThemeSync } from '@renderer/components/theme-sync'
+ import { WindowControlsOverlayProvider } from '@renderer/components/window-chrome/window-controls-overlay-provider'
++import { followAndroidWaiting } from '@renderer/lib/android-waiting'
+ import {
+   bootstrapRendererLocale,
+   type RendererWindowId,
+@@ -92,7 +93,10 @@ function Root({
  }
  
  export async function startRenderer(rootContainer: HTMLElement): Promise<void> {
@@ -160,11 +655,32 @@ index b358461..831db49 100644
 +  // The Android app signs in before it loads the page.
 +  if (transport.platform !== 'web' || 'MotrixAndroid' in window)
 +    await bootstrapRendererLocale(windowId)
++  followAndroidWaiting()
    const root = createRoot(rootContainer)
  
    if (windowId === 'add-task') {
+diff --git a/src/renderer/components/add-task/advanced-panel.tsx b/src/renderer/components/add-task/advanced-panel.tsx
+index 6f0fec0..a1900ee 100644
+--- a/src/renderer/components/add-task/advanced-panel.tsx
++++ b/src/renderer/components/add-task/advanced-panel.tsx
+@@ -359,6 +359,7 @@ function DenseField({
+             {multiline ? (
+               <Textarea
+                 {...field}
++                dir="ltr"
+                 placeholder={placeholder}
+                 value={typeof field.value === 'string' ? field.value : ''}
+                 onChange={(e) => field.onChange(e.target.value)}
+@@ -368,6 +369,7 @@ function DenseField({
+             ) : (
+               <Input
+                 {...field}
++                dir={type === 'number' ? undefined : 'ltr'}
+                 type={type}
+                 min={min}
+                 max={max}
 diff --git a/src/renderer/components/add-task/media-draft-panel.tsx b/src/renderer/components/add-task/media-draft-panel.tsx
-index 3808b9e..06b3aa3 100644
+index 3808b9e..fa501f9 100644
 --- a/src/renderer/components/add-task/media-draft-panel.tsx
 +++ b/src/renderer/components/add-task/media-draft-panel.tsx
 @@ -3,7 +3,6 @@ import { Button } from '@renderer/components/ui/button'
@@ -194,6 +710,536 @@ index 3808b9e..06b3aa3 100644
            )}
          </p>
          {onOpenSettings && (
+@@ -96,7 +92,7 @@ export function MediaDraftPanel({
+           <Button
+             size="sm"
+             variant="ghost"
+-            className="-ms-1 h-6 px-1 text-xs text-muted-foreground"
++            className="-ms-1 h-6 px-1 text-xs text-muted-foreground max-md:h-auto max-md:max-w-full max-md:flex-wrap max-md:justify-start max-md:gap-y-0 max-md:py-1"
+             aria-label={t('mediaPicker.choose')}
+             title={t('mediaPicker.choose')}
+             aria-expanded={false}
+diff --git a/src/renderer/components/add-task/media-options.tsx b/src/renderer/components/add-task/media-options.tsx
+index f1bd905..c8f2ed6 100644
+--- a/src/renderer/components/add-task/media-options.tsx
++++ b/src/renderer/components/add-task/media-options.tsx
+@@ -141,7 +141,11 @@ export function MediaCard({
+             </SelectContent>
+           </Select>
+         ) : (
+-          <p className="truncate text-sm font-semibold leading-6" title={title}>
++          <p
++            dir="auto"
++            className="truncate text-left text-sm font-semibold leading-6 max-md:line-clamp-2 max-md:whitespace-normal max-md:leading-5 rtl:text-right"
++            title={title}
++          >
+             {title}
+           </p>
+         )}
+diff --git a/src/renderer/components/add-task/torrent-info-header.tsx b/src/renderer/components/add-task/torrent-info-header.tsx
+index 941d198..7b14dd5 100644
+--- a/src/renderer/components/add-task/torrent-info-header.tsx
++++ b/src/renderer/components/add-task/torrent-info-header.tsx
+@@ -24,7 +24,7 @@ export function TorrentInfoHeader({ onClear }: TorrentInfoHeaderProps) {
+         {t('common.name')}
+       </span>
+       <span
+-        className="min-w-0 flex-1 truncate text-sm font-medium text-foreground [direction:rtl] [text-align:left]"
++        className="min-w-0 flex-1 truncate text-sm font-medium text-foreground [direction:rtl] [text-align:left] max-md:line-clamp-2 max-md:whitespace-normal max-md:break-all max-md:[direction:ltr] max-md:rtl:text-right"
+         title={meta.name}
+       >
+         {meta.name}
+diff --git a/src/renderer/components/create-torrent/creator-sections.tsx b/src/renderer/components/create-torrent/creator-sections.tsx
+index b02ecb7..47860c9 100644
+--- a/src/renderer/components/create-torrent/creator-sections.tsx
++++ b/src/renderer/components/create-torrent/creator-sections.tsx
+@@ -193,6 +193,7 @@ export function TorrentSummary({
+           <TorrentFileIcon className="size-5" />
+         </span>
+         <h2
++          dir="auto"
+           className="min-w-0 truncate text-base font-semibold leading-5 tracking-tight"
+           title={filename}
+         >
+diff --git a/src/renderer/components/desktop-kit/hooks/use-compact-header.ts b/src/renderer/components/desktop-kit/hooks/use-compact-header.ts
+index 2f54ce2..62f3588 100644
+--- a/src/renderer/components/desktop-kit/hooks/use-compact-header.ts
++++ b/src/renderer/components/desktop-kit/hooks/use-compact-header.ts
+@@ -14,3 +14,10 @@ export function useCompactHeader(): boolean {
+   if (!ctx) return false
+   return ctx.isMobile || ctx.state === 'collapsed'
+ }
++
++/** Width of a toolbar button. A finger needs more room than a mouse pointer. */
++export function useToolbarButtonSize(): number {
++  const compact = useCompactHeader()
++  if (!compact) return 30
++  return window.matchMedia?.('(pointer: coarse)').matches ? 36 : 24
++}
+diff --git a/src/renderer/components/desktop-kit/inspector-drawer.tsx b/src/renderer/components/desktop-kit/inspector-drawer.tsx
+index eb97b22..cefcb4b 100644
+--- a/src/renderer/components/desktop-kit/inspector-drawer.tsx
++++ b/src/renderer/components/desktop-kit/inspector-drawer.tsx
+@@ -41,6 +41,7 @@ export function InspectorDrawer({
+   snap,
+   onSnapChange,
+   onClose,
++  onClosed,
+   title,
+   resizeLabel,
+   renderHeader,
+@@ -55,6 +56,8 @@ export function InspectorDrawer({
+   snap: InspectorSnap
+   onSnapChange: (snap: InspectorSnap) => void
+   onClose: () => void
++  /** After the drawer has left the screen. */
++  onClosed?: () => void
+   title: string
+   resizeLabel: string
+   renderHeader: (resizeHandle: ReactNode) => ReactNode
+@@ -96,6 +99,8 @@ export function InspectorDrawer({
+       swipeDirection="down"
+       snapPoints={snapPoints}
+       snapPoint={height}
++      // The drawer goes back to its default when it closes.
++      defaultSnapPoint={height}
+       snapToSequentialPoints
+       onSnapPointChange={(point) => {
+         if (typeof point === 'number') selectHeight(point)
+@@ -116,10 +121,15 @@ export function InspectorDrawer({
+         }
+         onClose()
+       }}
++      onOpenChangeComplete={(next) => {
++        if (!next) onClosed?.()
++      }}
+     >
+       <DrawerPortal container={container}>
+         <DrawerViewport
+-          className="pointer-events-none absolute inset-0 z-30 flex items-end overflow-hidden"
++          // Not "hidden": the browser would scroll that to a tab which gets the
++          // focus while the drawer is still on its way up.
++          className="pointer-events-none absolute inset-0 z-30 flex items-end overflow-clip"
+           style={{ bottom: bottomInset }}
+         >
+           <DrawerPopup
+@@ -174,6 +184,10 @@ export function InspectorDrawer({
+                     event.stopPropagation()
+                 }}
+               >
++                <span
++                  aria-hidden="true"
++                  className="mx-auto mt-1.5 h-1 w-9 shrink-0 rounded-full bg-border md:hidden"
++                />
+                 {renderHeader(
+                   // biome-ignore lint/a11y/useSemanticElements: The header's empty space is a keyboard-adjustable drawer resize control.
+                   <div
+@@ -184,7 +198,7 @@ export function InspectorDrawer({
+                     aria-valuemin={snapPoints[0]}
+                     aria-valuemax={maximum}
+                     aria-valuenow={height}
+-                    className="min-w-6 flex-1 self-stretch outline-none focus-visible:shadow-[inset_0_-1px_0_var(--ring)]"
++                    className="min-w-6 flex-1 self-stretch outline-none focus-visible:shadow-[inset_0_-1px_0_var(--ring)] max-md:hidden"
+                     onKeyDown={(event) => {
+                       if (
+                         !['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(
+diff --git a/src/renderer/components/desktop-kit/panel/header-action-button.tsx b/src/renderer/components/desktop-kit/panel/header-action-button.tsx
+index 817c41b..cc88a1e 100644
+--- a/src/renderer/components/desktop-kit/panel/header-action-button.tsx
++++ b/src/renderer/components/desktop-kit/panel/header-action-button.tsx
+@@ -12,7 +12,7 @@ import { useCompactHeader } from '../hooks/use-compact-header'
+ // Keep the glyph geometrically centered inside that target; the complete
+ // button stays on the shared WindowChrome centerline.
+ export const COMPACT_ACTION_CLASS =
+-  'size-7 p-0 [&>svg]:size-4 [&>svg]:opacity-50 hover:[&>svg]:opacity-75 focus-visible:[&>svg]:opacity-75'
++  'size-7 pointer-coarse:size-9 p-0 [&>svg]:size-4 [&>svg]:opacity-50 hover:[&>svg]:opacity-75 focus-visible:[&>svg]:opacity-75'
+ 
+ /**
+  * A PanelShell header action that adapts to the compact header: full mode
+diff --git a/src/renderer/components/desktop-kit/panel/panel-shell.tsx b/src/renderer/components/desktop-kit/panel/panel-shell.tsx
+index c998e34..edcf3b8 100644
+--- a/src/renderer/components/desktop-kit/panel/panel-shell.tsx
++++ b/src/renderer/components/desktop-kit/panel/panel-shell.tsx
+@@ -51,7 +51,8 @@ export function PanelShell({
+           // wrapper in AppLayout), i.e. centerline y=27. The inset sits 8px
+           // down (m-2), so 5px top padding centers a 28px row at
+           // 8 + 5 + 14 = 27 — same line as the traffic lights ({x:20,y:20}).
+-          'compact-header:py-[5px]',
++          // The larger buttons of a touch screen need less padding for that.
++          'compact-header:py-[5px] compact-header:pointer-coarse:pt-px',
+           'compact-header:ps-[var(--window-chrome-safe-area-leading)] compact-header:pe-[var(--window-chrome-safe-area-trailing)]',
+           headerClassName
+         )}
+@@ -68,7 +69,7 @@ export function PanelShell({
+           // Keep actions above the z-30 WindowChrome drag strip but below the
+           // z-50 modal layer so dialogs always cover background controls.
+           className={cn(
+-            'relative z-40 flex min-h-9 shrink-0 items-center gap-2 compact-header:min-h-7',
++            'relative z-40 flex min-h-9 shrink-0 items-center gap-2 compact-header:min-h-7 compact-header:pointer-coarse:min-h-9',
+             'app-no-drag',
+             actionsDraggable && 'compact-header:app-drag',
+             actionsClassName
+diff --git a/src/renderer/components/desktop-kit/toolbar/toolbar-button.tsx b/src/renderer/components/desktop-kit/toolbar/toolbar-button.tsx
+index ef23d94..bbdd553 100644
+--- a/src/renderer/components/desktop-kit/toolbar/toolbar-button.tsx
++++ b/src/renderer/components/desktop-kit/toolbar/toolbar-button.tsx
+@@ -10,7 +10,7 @@ import type { ComponentProps, ReactElement } from 'react'
+ 
+ const controlClassName = cn(
+   buttonVariants({ variant: 'ghost', size: 'icon' }),
+-  'app-no-drag toolbar-button relative size-[30px] compact-header:size-6 rounded-full text-foreground bg-transparent transition-colors duration-150 active:duration-0 motion-reduce:transition-none hover:bg-accent active:bg-accent [&>svg]:size-[18px] compact-header:[&>svg]:size-4 [&>svg]:opacity-90 focus-visible:ring-1 focus-visible:ring-[#7388a3] dark:focus-visible:ring-[#97aac4] aria-pressed:bg-accent data-popup-open:bg-accent'
++  'app-no-drag toolbar-button relative size-[30px] compact-header:size-6 compact-header:pointer-coarse:size-9 rounded-full text-foreground bg-transparent transition-colors duration-150 active:duration-0 motion-reduce:transition-none hover:bg-accent active:bg-accent [&>svg]:size-[18px] compact-header:[&>svg]:size-4 compact-header:pointer-coarse:[&>svg]:size-5 [&>svg]:opacity-90 focus-visible:ring-1 focus-visible:ring-[#7388a3] dark:focus-visible:ring-[#97aac4] aria-pressed:bg-accent data-popup-open:bg-accent'
+ )
+ 
+ function withTooltip(control: ReactElement, label?: string) {
+diff --git a/src/renderer/components/desktop-kit/toolbar/toolbar-group.tsx b/src/renderer/components/desktop-kit/toolbar/toolbar-group.tsx
+index 4299158..3dc4f08 100644
+--- a/src/renderer/components/desktop-kit/toolbar/toolbar-group.tsx
++++ b/src/renderer/components/desktop-kit/toolbar/toolbar-group.tsx
+@@ -14,7 +14,7 @@ export function ToolbarGroup({
+     <div
+       {...props}
+       className={cn(
+-        'app-no-drag toolbar-glass-surface flex h-9 shrink-0 items-center gap-1 rounded-full border border-border/70 bg-background/70 p-0.5 compact-header:h-[30px]',
++        'app-no-drag toolbar-glass-surface flex h-9 shrink-0 items-center gap-1 rounded-full border border-border/70 bg-background/70 p-0.5 compact-header:h-[30px] compact-header:pointer-coarse:h-[42px]',
+         className
+       )}
+     >
+diff --git a/src/renderer/components/desktop-kit/toolbar/toolbar-search.tsx b/src/renderer/components/desktop-kit/toolbar/toolbar-search.tsx
+index a012d0c..537915c 100644
+--- a/src/renderer/components/desktop-kit/toolbar/toolbar-search.tsx
++++ b/src/renderer/components/desktop-kit/toolbar/toolbar-search.tsx
+@@ -10,7 +10,7 @@ import {
+   useRef,
+   useState,
+ } from 'react'
+-import { useCompactHeader } from '../hooks/use-compact-header'
++import { useToolbarButtonSize } from '../hooks/use-compact-header'
+ import { ToolbarButton } from './toolbar-button'
+ import { ToolbarGroup } from './toolbar-group'
+ 
+@@ -36,10 +36,36 @@ export interface ToolbarSearchProps {
+   'data-filter-active'?: boolean
+ }
+ 
++/**
++ * The text of a field whose owner may hand it back later than the next key,
++ * such as from the address of the page. React would undo that key, so the field
++ * keeps what was typed and only follows a text that it did not send itself.
++ */
++function useTypedText(
++  value: string,
++  onValueChange: (value: string) => void
++): [string, (value: string) => void] {
++  const [typed, setTyped] = useState(value)
++  const sent = useRef<string[]>([])
++  useEffect(() => {
++    const index = sent.current.indexOf(value)
++    sent.current = index < 0 ? [] : sent.current.slice(index + 1)
++    if (index < 0) setTyped(value)
++  }, [value])
++  return [
++    typed,
++    (next) => {
++      sent.current.push(next)
++      setTyped(next)
++      onValueChange(next)
++    },
++  ]
++}
++
+ /** Shared disclosure, focus, clear and Escape behavior for panel searches. */
+ export function ToolbarSearch({
+-  value,
+-  onValueChange,
++  value: givenValue,
++  onValueChange: sendValue,
+   label,
+   clearLabel,
+   placeholder = label,
+@@ -51,7 +77,8 @@ export function ToolbarSearch({
+   width = 230,
+   ...props
+ }: ToolbarSearchProps) {
+-  const compact = useCompactHeader()
++  const buttonSize = useToolbarButtonSize()
++  const [value, onValueChange] = useTypedText(givenValue, sendValue)
+   const [requested, setRequested] = useState(false)
+   const expanded =
+     (controlledExpanded ?? requested) || Boolean(value.trim()) || keepExpanded
+@@ -109,7 +136,7 @@ export function ToolbarSearch({
+         expanded &&
+           'min-w-20 shrink has-[input:focus]:border-[#7388a3] dark:has-[input:focus]:border-[#97aac4]'
+       )}
+-      style={{ width: expanded ? width : compact ? 30 : 36 }}
++      style={{ width: expanded ? width : buttonSize + 6 }}
+     >
+       {expanded ? (
+         <>
+@@ -144,7 +171,7 @@ export function ToolbarSearch({
+                 requestExpanded(false)
+               } else onEmptyEscape?.()
+             }}
+-            className="h-[30px] w-full min-w-0 border-0 bg-transparent px-1 text-[13px] outline-none placeholder:text-muted-foreground compact-header:h-6 compact-header:text-xs"
++            className="h-[30px] w-full min-w-0 border-0 bg-transparent px-1 text-[13px] outline-none placeholder:text-muted-foreground compact-header:h-6 compact-header:text-xs compact-header:pointer-coarse:h-9 compact-header:pointer-coarse:text-sm"
+           />
+           {value.length > 0 && (
+             <ToolbarButton
+diff --git a/src/renderer/components/desktop-kit/toolbar/toolbar.test.tsx b/src/renderer/components/desktop-kit/toolbar/toolbar.test.tsx
+index 972000a..3d3f879 100644
+--- a/src/renderer/components/desktop-kit/toolbar/toolbar.test.tsx
++++ b/src/renderer/components/desktop-kit/toolbar/toolbar.test.tsx
+@@ -39,7 +39,42 @@ function SearchExample({ initialValue = '', keepExpanded = false }) {
+   )
+ }
+ 
++function SlowOwner() {
++  const [value, setValue] = useState('')
++  return (
++    <>
++      <Toolbar label="Files">
++        <ToolbarSearch
++          value={value}
++          onValueChange={(next) => setTimeout(() => setValue(next), 20)}
++          label="Search files"
++          clearLabel="Clear search"
++          keepExpanded
++        />
++      </Toolbar>
++      <output>{value}</output>
++      <button type="button" onClick={() => setValue('other')}>
++        Change
++      </button>
++    </>
++  )
++}
++
+ describe('Toolbar', () => {
++  it('keeps every key when its owner hands the text back later', async () => {
++    const user = userEvent.setup()
++    render(<SlowOwner />)
++    const input = screen.getByRole('textbox', { name: 'Search files' })
++    await user.type(input, 'film')
++    expect(input).toHaveValue('film')
++    await waitFor(() =>
++      expect(screen.getByRole('status')).toHaveTextContent('film')
++    )
++    expect(input).toHaveValue('film')
++    await user.click(screen.getByRole('button', { name: 'Change' }))
++    expect(input).toHaveValue('other')
++  })
++
+   it('moves focus across buttons and links with arrows, skipping disabled controls', async () => {
+     const user = userEvent.setup()
+     render(<SearchExample />)
+diff --git a/src/renderer/components/file-list/file-list.tsx b/src/renderer/components/file-list/file-list.tsx
+index ec79468..fc4d5a1 100644
+--- a/src/renderer/components/file-list/file-list.tsx
++++ b/src/renderer/components/file-list/file-list.tsx
+@@ -2,7 +2,9 @@ import { MiddleEllipsis } from '@renderer/components/desktop-kit/middle-ellipsis
+ import { VirtualList } from '@renderer/components/desktop-kit/virtual-list/virtual-list'
+ import { Checkbox } from '@renderer/components/ui/checkbox'
+ import { useByteFormat } from '@renderer/hooks/use-byte-format'
++import { useIsMobile } from '@renderer/hooks/use-mobile'
+ import { cn } from '@renderer/lib/utils'
++import { getPathDisplayParts } from '@shared/lib/path-display'
+ import { extractExtension } from '@shared/lib/path-ext'
+ import type { BaseFileRow } from '@shared/types/file-row'
+ import { type ReactNode, useMemo } from 'react'
+@@ -42,7 +44,13 @@ export function FileList<T extends BaseFileRow = BaseFileRow>({
+   const { formatBytes } = useByteFormat()
+ 
+   const { t } = useTranslation()
+-  const minWidth = renderRowTrailing ? 'min-w-[384px]' : 'min-w-[320px]'
++  // The name gets two lines on a phone: episodes often differ in the middle.
++  const phone = useIsMobile()
++  const minWidth = phone
++    ? undefined
++    : renderRowTrailing
++      ? 'min-w-[384px]'
++      : 'min-w-[320px]'
+ 
+   const selectedSet = useMemo(() => new Set(selectedIndices), [selectedIndices])
+   const allSelected =
+@@ -81,10 +89,11 @@ export function FileList<T extends BaseFileRow = BaseFileRow>({
+ 
+   return (
+     <VirtualList<T>
++      key={String(phone)}
+       scrollbar={scrollbar}
+       items={files}
+       getId={(f) => String(f.index)}
+-      rowHeight={32}
++      rowHeight={phone ? 44 : 32}
+       className={cn('h-full w-full', className)}
+       renderHeader={() => (
+         <div
+@@ -106,7 +115,7 @@ export function FileList<T extends BaseFileRow = BaseFileRow>({
+             <span className="min-w-0 flex-1 tabular-nums">{summary}</span>
+             {headerSlot}
+           </div>
+-          {showColumnHeaders && (
++          {showColumnHeaders && !phone && (
+             <div className="mt-2 flex items-center gap-2 font-medium">
+               <span className="size-4 shrink-0" aria-hidden="true" />
+               <span className="min-w-0 flex-1 truncate">
+@@ -131,6 +140,39 @@ export function FileList<T extends BaseFileRow = BaseFileRow>({
+         const isSelected = selectedSet.has(file.index)
+         const extension = extractExtension(file.path)
+         const fileType = extension.slice(1) || '—'
++        const size = renderRowSize
++          ? renderRowSize(file)
++          : formatBytes(file.size)
++        if (phone) {
++          const { start, ellipsis, end } = getPathDisplayParts(file.path, 44)
++          return (
++            // biome-ignore lint/a11y/noLabelWithoutControl: Checkbox renders the control.
++            <label
++              className={cn(
++                'flex h-full items-center gap-2 border-b border-border/50 px-3 text-xs',
++                isSelected && 'bg-accent/30'
++              )}
++            >
++              <Checkbox
++                checked={isSelected}
++                onCheckedChange={() => toggleFile(file.index)}
++                disabled={readOnly}
++                aria-label={file.path}
++              />
++              <span
++                dir="auto"
++                title={file.path}
++                className="line-clamp-2 min-w-0 flex-1 break-all text-left rtl:text-right"
++              >
++                {start + ellipsis + end}
++              </span>
++              <span className="flex shrink-0 flex-col items-end tabular-nums text-muted-foreground">
++                <span>{size}</span>
++                {renderRowTrailing?.(file)}
++              </span>
++            </label>
++          )
++        }
+         return (
+           <div
+             className={cn(
+@@ -160,7 +202,7 @@ export function FileList<T extends BaseFileRow = BaseFileRow>({
+               {fileType}
+             </span>
+             <span className="w-18 shrink-0 truncate text-end text-xs tabular-nums text-muted-foreground">
+-              {renderRowSize ? renderRowSize(file) : formatBytes(file.size)}
++              {size}
+             </span>
+             {renderRowTrailing && (
+               <span className="w-14 shrink-0 truncate text-end">
+diff --git a/src/renderer/components/settings-kit/settings-fields.tsx b/src/renderer/components/settings-kit/settings-fields.tsx
+index c05ab8a..cb5ef85 100644
+--- a/src/renderer/components/settings-kit/settings-fields.tsx
++++ b/src/renderer/components/settings-kit/settings-fields.tsx
+@@ -184,7 +184,7 @@ export function SettingsNumberField<
+   max,
+   step,
+   placeholder,
+-  inputClassName = 'w-30 h-8',
++  inputClassName = 'w-30 min-w-24 h-8',
+   suffix,
+   footer,
+ }: BaseFieldProps<Values, Name> & {
+diff --git a/src/renderer/components/settings-kit/settings-form-row.tsx b/src/renderer/components/settings-kit/settings-form-row.tsx
+index 605cd6a..4235783 100644
+--- a/src/renderer/components/settings-kit/settings-form-row.tsx
++++ b/src/renderer/components/settings-kit/settings-form-row.tsx
+@@ -1,10 +1,14 @@
+ import { FormItem, FormMessage } from '@renderer/components/ui/form'
+ import type { ReactNode } from 'react'
+ 
++/** On a phone a wide control goes below its label, not out of the dialog. */
++export const settingsRowClassName =
++  'flex items-start justify-between gap-4 max-md:flex-wrap max-md:gap-y-2 max-md:[&>*]:max-w-full max-md:[&>:first-child]:flex-[1_1_8rem]'
++
+ /** Keep errors below the row without changing its label/control layout. */
+ export function SettingsFormRow({
+   children,
+-  className = 'flex items-start justify-between gap-4',
++  className = settingsRowClassName,
+ }: {
+   children: ReactNode
+   className?: string
+diff --git a/src/renderer/components/ui/alert-dialog.tsx b/src/renderer/components/ui/alert-dialog.tsx
+index b55de0a..2a0f7fb 100644
+--- a/src/renderer/components/ui/alert-dialog.tsx
++++ b/src/renderer/components/ui/alert-dialog.tsx
+@@ -115,7 +115,7 @@ function AlertDialogTitle({
+     <AlertDialogPrimitive.Title
+       data-slot="alert-dialog-title"
+       className={cn(
+-        'font-heading text-lg font-medium sm:group-data-[size=default]/alert-dialog-content:group-has-data-[slot=alert-dialog-media]/alert-dialog-content:col-start-2',
++        'font-heading text-lg font-medium [overflow-wrap:anywhere] sm:group-data-[size=default]/alert-dialog-content:group-has-data-[slot=alert-dialog-media]/alert-dialog-content:col-start-2',
+         className
+       )}
+       {...props}
+@@ -131,7 +131,7 @@ function AlertDialogDescription({
+     <AlertDialogPrimitive.Description
+       data-slot="alert-dialog-description"
+       className={cn(
+-        'text-sm text-balance text-muted-foreground md:text-pretty *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground',
++        'text-sm text-balance text-muted-foreground [overflow-wrap:anywhere] md:text-pretty *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground',
+         className
+       )}
+       {...props}
+diff --git a/src/renderer/components/ui/dialog.tsx b/src/renderer/components/ui/dialog.tsx
+index d84c4e1..44a371e 100644
+--- a/src/renderer/components/ui/dialog.tsx
++++ b/src/renderer/components/ui/dialog.tsx
+@@ -127,7 +127,10 @@ function DialogTitle({ className, ...props }: DialogPrimitive.Title.Props) {
+   return (
+     <DialogPrimitive.Title
+       data-slot="dialog-title"
+-      className={cn('font-heading leading-none font-medium', className)}
++      className={cn(
++        'font-heading leading-none font-medium [overflow-wrap:anywhere]',
++        className
++      )}
+       {...props}
+     />
+   )
+@@ -141,7 +144,7 @@ function DialogDescription({
+     <DialogPrimitive.Description
+       data-slot="dialog-description"
+       className={cn(
+-        'text-sm text-muted-foreground *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground',
++        'text-sm text-muted-foreground [overflow-wrap:anywhere] *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground',
+         className
+       )}
+       {...props}
+diff --git a/src/renderer/components/ui/dropdown-menu.tsx b/src/renderer/components/ui/dropdown-menu.tsx
+index 882488e..952ee51 100644
+--- a/src/renderer/components/ui/dropdown-menu.tsx
++++ b/src/renderer/components/ui/dropdown-menu.tsx
+@@ -211,7 +211,7 @@ function DropdownMenuShortcut({
+     <span
+       data-slot="dropdown-menu-shortcut"
+       className={cn(
+-        'ms-auto shrink-0 whitespace-nowrap text-xs text-muted-foreground',
++        'ms-auto shrink-0 whitespace-nowrap text-xs text-muted-foreground pointer-coarse:hidden',
+         className
+       )}
+       {...props}
+diff --git a/src/renderer/components/ui/menu-density.css b/src/renderer/components/ui/menu-density.css
+index dbfd4fb..e42dc44 100644
+--- a/src/renderer/components/ui/menu-density.css
++++ b/src/renderer/components/ui/menu-density.css
+@@ -22,3 +22,10 @@
+   line-height: inherit;
+   letter-spacing: normal;
+ }
++/* Room for a finger, as in the menu of the app. */
++@media (pointer: coarse) {
++  [data-menu-density="compact"] [role^="menuitem"] {
++    min-height: 40px;
++    font-size: 14px;
++  }
++}
 diff --git a/src/renderer/features/plugin-operations/operation-form.tsx b/src/renderer/features/plugin-operations/operation-form.tsx
 index 93d6882..3ae8f11 100644
 --- a/src/renderer/features/plugin-operations/operation-form.tsx
@@ -215,6 +1261,66 @@ index 93d6882..3ae8f11 100644
                    <Button
                      size="sm"
                      variant="outline"
+diff --git a/src/renderer/features/web-directory-picker/web-directory-picker-dialog.tsx b/src/renderer/features/web-directory-picker/web-directory-picker-dialog.tsx
+index cc237b5..734a4f1 100644
+--- a/src/renderer/features/web-directory-picker/web-directory-picker-dialog.tsx
++++ b/src/renderer/features/web-directory-picker/web-directory-picker-dialog.tsx
+@@ -1291,6 +1291,22 @@ const DirectoryEntries = memo(function DirectoryEntries({
+           <span dir="ltr" className="truncate whitespace-pre">
+             {item.name}
+           </span>
++          {item.kind !== 'file' && (
++            // A finger would have to know that a double tap opens the folder.
++            <button
++              type="button"
++              tabIndex={-1}
++              aria-label={t('panel.downloads.action.openFolder')}
++              disabled={locked}
++              className="-me-2 ms-auto hidden h-full w-10 shrink-0 items-center justify-center text-muted-foreground pointer-coarse:flex"
++              onClick={(event) => {
++                event.stopPropagation()
++                controller.openEntry(item.path)
++              }}
++            >
++              <ChevronRightIcon aria-hidden className="size-4 rtl:rotate-180" />
++            </button>
++          )}
+         </div>
+       )}
+     />
+diff --git a/src/renderer/hooks/use-mobile.ts b/src/renderer/hooks/use-mobile.ts
+index 4331d5c..3dbc2f3 100644
+--- a/src/renderer/hooks/use-mobile.ts
++++ b/src/renderer/hooks/use-mobile.ts
+@@ -2,18 +2,15 @@ import * as React from 'react'
+ 
+ const MOBILE_BREAKPOINT = 768
+ 
+-export function useIsMobile() {
+-  const [isMobile, setIsMobile] = React.useState<boolean | undefined>(undefined)
+-
+-  React.useEffect(() => {
+-    const mql = window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT - 1}px)`)
+-    const onChange = () => {
+-      setIsMobile(window.innerWidth < MOBILE_BREAKPOINT)
+-    }
+-    mql.addEventListener('change', onChange)
+-    setIsMobile(window.innerWidth < MOBILE_BREAKPOINT)
+-    return () => mql.removeEventListener('change', onChange)
+-  }, [])
++function subscribe(onChange: () => void) {
++  window.addEventListener('resize', onChange)
++  return () => window.removeEventListener('resize', onChange)
++}
+ 
+-  return !!isMobile
++/** Knows it from the first render on, so a phone never shows the desktop layout first. */
++export function useIsMobile() {
++  return React.useSyncExternalStore(
++    subscribe,
++    () => window.innerWidth < MOBILE_BREAKPOINT
++  )
+ }
 diff --git a/src/renderer/hooks/use-notification-toasts.ts b/src/renderer/hooks/use-notification-toasts.ts
 index a2810be..efe73e5 100644
 --- a/src/renderer/hooks/use-notification-toasts.ts
@@ -230,6 +1336,293 @@ index a2810be..efe73e5 100644
        if (n.severity !== 'error' && !isCompatibilityWarning && !isTaskComplete)
          return
  
+diff --git a/src/renderer/lib/android-waiting.ts b/src/renderer/lib/android-waiting.ts
+new file mode 100644
+index 0000000..9ccec45
+--- /dev/null
++++ b/src/renderer/lib/android-waiting.ts
+@@ -0,0 +1,29 @@
++import { transport } from '@renderer/lib/transport'
++import { Events } from '@shared/protocol/events'
++import { Queries } from '@shared/protocol/queries'
++import type { AndroidStats } from '@shared/types/stats'
++import { create } from 'zustand'
++
++type AndroidWaiting = Pick<AndroidStats, 'offlineTasks' | 'waitsFor'>
++
++const useStore = create<AndroidWaiting>(() => ({
++  offlineTasks: [],
++  waitsFor: 'internet',
++}))
++
++/** What a download waits for on a phone that is offline, before it goes on by itself. */
++export const useAndroidWaiting = (taskId: string | undefined) =>
++  useStore(({ offlineTasks, waitsFor }) =>
++    taskId && offlineTasks.includes(taskId) ? waitsFor : undefined
++  )
++
++export function followAndroidWaiting() {
++  const receive = (stats: unknown) => {
++    const { offlineTasks = [], waitsFor = 'internet' } =
++      stats as Partial<AndroidWaiting>
++    useStore.setState({ offlineTasks, waitsFor })
++  }
++  transport.on(Events.StatsUpdated, receive)
++  // Fails before the user signed in. Then the next event tells.
++  transport.invoke(Queries.GetStats).then(receive, () => {})
++}
+diff --git a/src/renderer/platform/nas.ts b/src/renderer/platform/nas.ts
+index aa5a9b8..50c981c 100644
+--- a/src/renderer/platform/nas.ts
++++ b/src/renderer/platform/nas.ts
+@@ -10,6 +10,7 @@ export const isSynology = () =>
+   useOperatorSession.getState().status?.mode === 'synologyDsm'
+ export const hasHostFileActions = () =>
+   __MOTRIX_TARGET__ === 'electron' ||
++  'MotrixAndroid' in window ||
+   useOperatorSession.getState().status?.mode === 'fnosGateway' ||
+   useOperatorSession.getState().status?.nasCapabilities?.fileActions === true
+ export const hasNasTorrentPicker = () =>
+diff --git a/src/renderer/routes/dashboard/components/dashboard-grid.test.tsx b/src/renderer/routes/dashboard/components/dashboard-grid.test.tsx
+index a363840..89f36f7 100644
+--- a/src/renderer/routes/dashboard/components/dashboard-grid.test.tsx
++++ b/src/renderer/routes/dashboard/components/dashboard-grid.test.tsx
+@@ -442,27 +442,17 @@ describe('DashboardGrid', () => {
+ 
+     observer.triggerWidth(559)
+ 
+-    await waitFor(() => {
+-      expect(
+-        screen.queryByRole('button', { name: /Presets|预设/i })
+-      ).not.toBeInTheDocument()
+-    })
+-    expect(
+-      screen.getByRole('button', { name: /Configure|配置/i })
+-    ).toBeDisabled()
++    await waitFor(() =>
++      expect(document.body).not.toHaveClass('is-dashboard-dragging')
++    )
+     expect(
+-      screen.queryByRole('button', { name: /Tile size|卡片尺寸/i })
+-    ).not.toBeInTheDocument()
+-    expect(document.body).not.toHaveClass('is-dashboard-dragging')
++      screen.getByRole('button', { name: /Presets|预设/i })
++    ).toBeInTheDocument()
+     expect(grid.style.touchAction).toBe('')
+     expect(releasePointerCapture).toHaveBeenCalledWith(7)
+ 
+     observer.triggerWidth(560)
+-    const configure = screen.getByRole('button', { name: /Configure|配置/i })
+-    await waitFor(() => expect(configure).toBeEnabled())
+-    fireEvent.click(configure)
+-
+-    const secondDragHandle = getDragHandle('engine')
++    const secondDragHandle = await waitFor(() => getDragHandle('engine'))
+     const { releasePointerCapture: releaseOnUnmount } =
+       mockPointerCapture(secondDragHandle)
+     fireEvent.pointerDown(secondDragHandle, {
+@@ -478,6 +468,30 @@ describe('DashboardGrid', () => {
+     expect(releaseOnUnmount).toHaveBeenCalledWith(8)
+   })
+ 
++  it('moves a tile with buttons in a narrow window', async () => {
++    const observer = stubResizeObserver()
++    renderDefaultGrid()
++    observer.triggerWidth(359)
++    enterConfigureMode()
++
++    const order = () =>
++      [...document.querySelectorAll('[data-dashboard-tile-id]')]
++        .map((tile) => tile.getAttribute('data-dashboard-tile-id'))
++        .join(' ')
++    const buttons = (id: string) =>
++      within(screen.getByTestId(`dashboard-tile-${id}`)).getAllByRole('button')
++    expect(order()).toBe(
++      'engine speedLimit speedUp speedDown active transfer activity'
++    )
++    expect(buttons('engine')[0]).toBeDisabled()
++    fireEvent.click(buttons('engine')[1])
++    // A wide tile goes past the two that would not fit beside each other.
++    fireEvent.click(buttons('active')[0])
++    expect(order()).toBe(
++      'speedLimit engine active speedUp speedDown transfer activity'
++    )
++  })
++
+   it('exposes configure actions in a keyboard-accessible toolbar', async () => {
+     const user = userEvent.setup()
+     renderDefaultGrid()
+@@ -1557,9 +1571,6 @@ describe('DashboardGrid', () => {
+               ).not.toBeInTheDocument()
+             })
+             expect(grid.style.touchAction).toBe('')
+-            expect(
+-              screen.getByRole('button', { name: /Configure|配置/i })
+-            ).toBeDisabled()
+           } else {
+             unmount()
+             expect(
+diff --git a/src/renderer/routes/dashboard/components/dashboard-grid.tsx b/src/renderer/routes/dashboard/components/dashboard-grid.tsx
+index c58c264..fab9709 100644
+--- a/src/renderer/routes/dashboard/components/dashboard-grid.tsx
++++ b/src/renderer/routes/dashboard/components/dashboard-grid.tsx
+@@ -52,6 +52,7 @@ import {
+   normalizeDashboardLayout,
+   resizeTile,
+   setTileEnabled,
++  stepTile,
+ } from '../layout/dashboard-layout'
+ import {
+   applyDashboardPreset,
+@@ -908,7 +909,7 @@ export function DashboardGrid({
+     if (!editing) setDraftTiles(normalizedTiles)
+   }, [editing, normalizedTiles])
+ 
+-  const configurationUnavailable = configureDisabled || narrow
++  const configurationUnavailable = configureDisabled
+   const gridTiles = editing
+     ? draftTiles.filter((tile) => tile.enabled)
+     : normalizedTiles.filter((tile) => tile.enabled)
+@@ -1018,6 +1019,15 @@ export function DashboardGrid({
+     [cancelActiveInteraction]
+   )
+ 
++  const stepDraftTile = useCallback((id: DashboardTileId, step: -1 | 1) => {
++    setSaveError(false)
++    setPreviousPresetDraft(null)
++    setDraftTiles((tiles) => {
++      const result = stepTile(tiles, id, step)
++      return result.ok ? result.tiles : tiles
++    })
++  }, [])
++
+   const applyPreset = useCallback(
+     (id: DashboardLayoutPresetId) => {
+       cancelActiveInteraction()
+@@ -1307,6 +1317,11 @@ export function DashboardGrid({
+     return () => observer.disconnect()
+   }, [])
+ 
++  // Only the wide canvas has places to drag a tile to.
++  useEffect(() => {
++    if (narrow) cancelActiveInteraction()
++  }, [narrow, cancelActiveInteraction])
++
+   useEffect(
+     () => () => {
+       const session = interactionSessionRef.current
+@@ -1574,6 +1589,8 @@ export function DashboardGrid({
+                   tile.id
+                 )}
+                 editing={editing}
++                onStep={narrow ? stepDraftTile : undefined}
++                canStep={(step) => stepTile(draftTiles, tile.id, step).ok}
+                 dragging={draggingId === tile.id}
+                 labels={{
+                   drag: label.drag,
+diff --git a/src/renderer/routes/dashboard/components/dashboard-tile-frame.tsx b/src/renderer/routes/dashboard/components/dashboard-tile-frame.tsx
+index 38b334c..b36d6ca 100644
+--- a/src/renderer/routes/dashboard/components/dashboard-tile-frame.tsx
++++ b/src/renderer/routes/dashboard/components/dashboard-tile-frame.tsx
+@@ -1,5 +1,7 @@
+ import {
+   CheckIcon,
++  ChevronDownIcon,
++  ChevronUpIcon,
+   DragIcon,
+   PanelCompactIcon,
+   PanelHeaderIcon,
+@@ -72,6 +74,9 @@ export interface DashboardTileFrameProps {
+   ) => void
+   onResize?: (id: DashboardTileId, span: DashboardTileSpan) => void
+   onRemove?: (id: DashboardTileId) => void
++  /** Set in the single column of a narrow window, where tiles are not dragged. */
++  onStep?: (id: DashboardTileId, step: -1 | 1) => void
++  canStep?: (step: -1 | 1) => boolean
+ }
+ 
+ function ControlTooltip({
+@@ -101,6 +106,8 @@ export function DashboardTileFrame({
+   onResizeHandlePointerDown,
+   onResize,
+   onRemove,
++  onStep,
++  canStep,
+ }: DashboardTileFrameProps) {
+   const { t } = useTranslation()
+   const direction = useDirection()
+@@ -150,21 +157,48 @@ export function DashboardTileFrame({
+             )}
+             aria-hidden
+           />
+-          <div className="absolute top-2 right-2 z-20 flex items-center gap-1 rounded-md border bg-background/95 p-1 shadow-sm backdrop-blur">
+-            <ControlTooltip label={labels.drag}>
+-              <Button
+-                type="button"
+-                variant="ghost"
+-                size="icon-xs"
+-                aria-label={labels.drag}
+-                className="cursor-grab"
+-                onPointerDown={(event) =>
+-                  onDragHandlePointerDown?.(tile.id, event)
+-                }
+-              >
+-                <DragIcon aria-hidden />
+-              </Button>
+-            </ControlTooltip>
++          <div
++            className={cn(
++              'absolute top-2 end-2 z-20 flex items-center gap-1 rounded-md border bg-background/95 p-1 shadow-sm backdrop-blur',
++              onStep && '[&_button]:size-9'
++            )}
++          >
++            {onStep ? (
++              ([-1, 1] as const).map((step) => (
++                <Button
++                  key={step}
++                  type="button"
++                  variant="ghost"
++                  size="icon-xs"
++                  aria-label={t(
++                    step < 0 ? 'android.tileUp' : 'android.tileDown'
++                  )}
++                  disabled={!canStep?.(step)}
++                  onClick={() => onStep(tile.id, step)}
++                >
++                  {step < 0 ? (
++                    <ChevronUpIcon aria-hidden />
++                  ) : (
++                    <ChevronDownIcon aria-hidden />
++                  )}
++                </Button>
++              ))
++            ) : (
++              <ControlTooltip label={labels.drag}>
++                <Button
++                  type="button"
++                  variant="ghost"
++                  size="icon-xs"
++                  aria-label={labels.drag}
++                  className="cursor-grab"
++                  onPointerDown={(event) =>
++                    onDragHandlePointerDown?.(tile.id, event)
++                  }
++                >
++                  <DragIcon aria-hidden />
++                </Button>
++              </ControlTooltip>
++            )}
+             <ControlTooltip label={labels.remove}>
+               <Button
+                 type="button"
+@@ -291,6 +325,7 @@ export function DashboardTileFrame({
+             variant="ghost"
+             size="icon-xs"
+             aria-label={labels.resize ?? labels.sizeGroup}
++            hidden={Boolean(onStep)}
+             className="absolute right-0 bottom-0 z-20 size-5 touch-none cursor-nwse-resize rounded-tl-md rounded-tr-none rounded-br-[inherit] rounded-bl-none border border-border/60 bg-background/90 text-muted-foreground shadow-sm backdrop-blur hover:bg-accent/90 hover:text-foreground dark:bg-background/80"
+             onPointerDown={(event) =>
+               onResizeHandlePointerDown?.(tile.id, event)
 diff --git a/src/renderer/routes/dashboard/dashboard-page.tsx b/src/renderer/routes/dashboard/dashboard-page.tsx
 index b5317eb..732f9b9 100644
 --- a/src/renderer/routes/dashboard/dashboard-page.tsx
@@ -243,6 +1636,127 @@ index b5317eb..732f9b9 100644
      >
        <DashboardGrid
          layout={layout}
+diff --git a/src/renderer/routes/dashboard/layout/dashboard-layout.test.ts b/src/renderer/routes/dashboard/layout/dashboard-layout.test.ts
+index 576844d..896b1bd 100644
+--- a/src/renderer/routes/dashboard/layout/dashboard-layout.test.ts
++++ b/src/renderer/routes/dashboard/layout/dashboard-layout.test.ts
+@@ -14,6 +14,7 @@ import {
+   normalizeDashboardLayout,
+   resizeTile,
+   setTileEnabled,
++  stepTile,
+ } from './dashboard-layout'
+ 
+ const disabledKnownTiles: DashboardTileLayout[] =
+@@ -229,6 +230,26 @@ describe('dashboard-layout engine', () => {
+     expect(base).toEqual(before)
+   })
+ 
++  it('steps a tile through a full canvas in reading order', () => {
++    const order = (tiles: DashboardTileLayout[], id: string, step: -1 | 1) => {
++      const result = stepTile(tiles, id as DashboardTileLayout['id'], step)
++      if (!result.ok) return result.reason
++      expect(result.tiles).toHaveLength(tiles.length)
++      expect(normalizeDashboardLayout(result.tiles)).toEqual(result.tiles)
++      return enabledTiles(result.tiles)
++        .map((tile) => tile.id)
++        .join(' ')
++    }
++    expect(order(fullCanvas(), 'engine', -1)).toBe('insufficient-space')
++    expect(order(fullCanvas(), 'engine', 1)).toBe(
++      'speedLimit engine speedUp speedDown active transfer activity'
++    )
++    expect(order(fullCanvas(), 'activity', -1)).toBe(
++      'engine speedLimit speedUp speedDown activity active transfer'
++    )
++    expect(order(fullCanvas(), 'activity', 1)).toBe('insufficient-space')
++  })
++
+   it('reports insufficient space without disabling an enabled tile', () => {
+     const saturated = fullCanvas()
+     const before = structuredClone(saturated)
+diff --git a/src/renderer/routes/dashboard/layout/dashboard-layout.ts b/src/renderer/routes/dashboard/layout/dashboard-layout.ts
+index 02cd881..68f0a76 100644
+--- a/src/renderer/routes/dashboard/layout/dashboard-layout.ts
++++ b/src/renderer/routes/dashboard/layout/dashboard-layout.ts
+@@ -230,6 +230,51 @@ export function moveTile(
+   return packed ? successful(packed) : failed('insufficient-space')
+ }
+ 
++/**
++ * Moves a tile up or down in the single column of a narrow window. The tiles
++ * keep their places on the 4x3 canvas, so it goes past as many tiles as it
++ * takes until all of them fit there in the new order.
++ */
++export function stepTile(
++  tiles: DashboardTileLayout[],
++  id: DashboardTileId,
++  step: -1 | 1
++): DashboardLayoutMutationResult {
++  const rest = canonicalizeDashboardTileOrder(tiles).filter(
++    (tile) => tile.enabled
++  )
++  const from = rest.findIndex((tile) => tile.id === id)
++  if (from < 0) return failed('insufficient-space')
++  const [moved] = rest.splice(from, 1)
++  for (let to = from + step; to >= 0 && to <= rest.length; to += step) {
++    const placed = placeInOrder(rest.toSpliced(to, 0, moved))
++    if (placed)
++      return successful([...placed, ...tiles.filter((tile) => !tile.enabled)])
++  }
++  return failed('insufficient-space')
++}
++
++function placeInOrder(
++  order: DashboardTileLayout[]
++): DashboardTileLayout[] | null {
++  const placed: DashboardTileLayout[] = []
++  let cell = 0
++  for (const tile of order) {
++    let slot: DashboardTileLayout | undefined
++    for (; !slot && cell < DASHBOARD_COLUMNS * DASHBOARD_ROWS; cell += 1) {
++      const candidate = {
++        ...tile,
++        x: cell % DASHBOARD_COLUMNS,
++        y: Math.floor(cell / DASHBOARD_COLUMNS),
++      }
++      if (isFree(placed, candidate)) slot = candidate
++    }
++    if (!slot) return null
++    placed.push(slot)
++  }
++  return placed
++}
++
+ export function resizeTile(
+   tiles: DashboardTileLayout[],
+   id: DashboardTileId,
+diff --git a/src/renderer/routes/dashboard/tiles/active-tile.tsx b/src/renderer/routes/dashboard/tiles/active-tile.tsx
+index 47532de..7227ccc 100644
+--- a/src/renderer/routes/dashboard/tiles/active-tile.tsx
++++ b/src/renderer/routes/dashboard/tiles/active-tile.tsx
+@@ -136,7 +136,7 @@ export function ActiveTile({
+                 <span className="mb-1 block text-[20px] leading-none text-foreground font-semibold">
+                   {count}
+                 </span>
+-                <span className="block truncate text-[10px] uppercase leading-none">
++                <span className="-my-1 block truncate py-1 text-[10px] uppercase leading-none">
+                   {t(`panel.dashboard.active.${key}`)}
+                 </span>
+               </div>
+diff --git a/src/renderer/routes/dashboard/tiles/engine-tile.tsx b/src/renderer/routes/dashboard/tiles/engine-tile.tsx
+index 8309bed..c008b12 100644
+--- a/src/renderer/routes/dashboard/tiles/engine-tile.tsx
++++ b/src/renderer/routes/dashboard/tiles/engine-tile.tsx
+@@ -184,7 +184,7 @@ function Sub({
+           : 'border-s px-3 first:border-s-0 first:ps-0 last:pe-0'
+       )}
+     >
+-      <span className="text-[11px] leading-none block truncate uppercase">
++      <span className="-my-1 block truncate py-1 text-[11px] uppercase leading-none">
+         {label}
+       </span>
+       <span
 diff --git a/src/renderer/routes/dashboard/tiles/nat-tile.tsx b/src/renderer/routes/dashboard/tiles/nat-tile.tsx
 index f5ceffa..09a17e6 100644
 --- a/src/renderer/routes/dashboard/tiles/nat-tile.tsx
@@ -258,8 +1772,32 @@ index f5ceffa..09a17e6 100644
  }
  
  function ElectronNatTile({ viewport, className }: NatTileProps) {
+diff --git a/src/renderer/routes/downloads/columns.ts b/src/renderer/routes/downloads/columns.ts
+index 678ff60..87b518d 100644
+--- a/src/renderer/routes/downloads/columns.ts
++++ b/src/renderer/routes/downloads/columns.ts
+@@ -1,6 +1,8 @@
+ import { TASK_SORT_COLUMNS, type TaskSortColumn } from './sort'
+ 
+ export const TASK_ROW_HEIGHT = 36
++/** Lines below each other instead of columns, on a phone. */
++export const TASK_PHONE_ROW_HEIGHT = 64
+ export const TASK_HEADER_HEIGHT = 36
+ const TASK_SELECTION_WIDTH = 36
+ 
+@@ -37,6 +39,10 @@ export function defaultTaskColumns() {
+ 
+ export type TaskColumn = ReturnType<typeof defaultTaskColumns>[number]
+ 
++export const TASK_PHONE_GRID_STYLE = {
++  gridTemplateColumns: `${TASK_SELECTION_WIDTH}px minmax(0, 1fr)`,
++}
++
+ export function taskGridStyle(columns: readonly TaskColumn[]) {
+   return {
+     gridTemplateColumns: `${TASK_SELECTION_WIDTH}px ${columns
 diff --git a/src/renderer/routes/downloads/downloads-more-menu.tsx b/src/renderer/routes/downloads/downloads-more-menu.tsx
-index da439c7..a236053 100644
+index da439c7..36e4393 100644
 --- a/src/renderer/routes/downloads/downloads-more-menu.tsx
 +++ b/src/renderer/routes/downloads/downloads-more-menu.tsx
 @@ -19,13 +19,15 @@ import {
@@ -288,6 +1826,538 @@ index da439c7..a236053 100644
  
    useEffect(() => {
      setNow(Date.now())
+@@ -136,7 +138,7 @@ export function DownloadsMoreMenu() {
+         data-slot="downloads-more"
+         data-active={active}
+         className={cn(
+-          'app-no-drag relative flex size-5 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted/50 text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground data-popup-open:bg-accent focus-visible:ring-2 focus-visible:ring-ring',
++          'app-no-drag relative flex size-5 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted/50 text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground data-popup-open:bg-accent focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:after:absolute pointer-coarse:after:-inset-2.5',
+           active && 'border-primary/30 bg-primary/10 text-primary'
+         )}
+       >
+diff --git a/src/renderer/routes/downloads/downloads-page.tsx b/src/renderer/routes/downloads/downloads-page.tsx
+index 75b65b2..49ecf18 100644
+--- a/src/renderer/routes/downloads/downloads-page.tsx
++++ b/src/renderer/routes/downloads/downloads-page.tsx
+@@ -1,6 +1,7 @@
+ import { PanelShell } from '@renderer/components/desktop-kit/panel/panel-shell'
+ import { Button } from '@renderer/components/ui/button'
+ import { Skeleton } from '@renderer/components/ui/skeleton'
++import { useIsMobile } from '@renderer/hooks/use-mobile'
+ import { useTaskList } from '@renderer/hooks/use-task-list'
+ import { useTransportMirror } from '@renderer/hooks/use-transport-mirror'
+ import {
+@@ -28,7 +29,11 @@ import {
+   useParams,
+   useSearchParams,
+ } from 'react-router'
+-import { TASK_HEADER_HEIGHT, TASK_ROW_HEIGHT } from './columns'
++import {
++  TASK_HEADER_HEIGHT,
++  TASK_PHONE_ROW_HEIGHT,
++  TASK_ROW_HEIGHT,
++} from './columns'
+ import { DownloadsToolbar } from './downloads-toolbar'
+ import {
+   applyFilter,
+@@ -375,20 +380,19 @@ export function DownloadsPage() {
+     if (gridElement) observer.observe(gridElement)
+     return () => observer.disconnect()
+   }, [container, status, hasReadySnapshot, filtered.length, taskListKey])
++  const rowHeight = useIsMobile() ? TASK_PHONE_ROW_HEIGHT : TASK_ROW_HEIGHT
+   const inspectorBottomInset = keepStatsBarVisible ? inspectorMetrics.footer : 0
+   // A wrapping footer in a short window must still leave one complete row
+   // below the sticky list header, even at the largest drawer snap.
+   const inspectorMaxHeight =
+     keepStatsBarVisible && inspectorMetrics.grid > 0
+-      ? Math.max(
+-          1,
+-          inspectorMetrics.grid - TASK_HEADER_HEIGHT - TASK_ROW_HEIGHT
+-        )
++      ? Math.max(1, inspectorMetrics.grid - TASK_HEADER_HEIGHT - rowHeight)
+       : undefined
+   const inspectorInset = resolveInspectorInset({
+     pageHeight: inspectorMetrics.page - inspectorBottomInset,
+     footerHeight: inspectorMetrics.footer - inspectorBottomInset,
+     gridHeight: inspectorMetrics.grid,
++    rowHeight,
+     maxHeight: inspectorMaxHeight,
+     snap: inspectorSnap,
+     open: inspectorOpen,
+diff --git a/src/renderer/routes/downloads/downloads-toolbar.tsx b/src/renderer/routes/downloads/downloads-toolbar.tsx
+index 0298c97..4a6c2ad 100644
+--- a/src/renderer/routes/downloads/downloads-toolbar.tsx
++++ b/src/renderer/routes/downloads/downloads-toolbar.tsx
+@@ -1,4 +1,7 @@
+-import { useCompactHeader } from '@renderer/components/desktop-kit/hooks/use-compact-header'
++import {
++  useCompactHeader,
++  useToolbarButtonSize,
++} from '@renderer/components/desktop-kit/hooks/use-compact-header'
+ import type { SelectionStore } from '@renderer/components/desktop-kit/selection/types'
+ import { Toolbar } from '@renderer/components/desktop-kit/toolbar/toolbar'
+ import { ToolbarGroup } from '@renderer/components/desktop-kit/toolbar/toolbar-group'
+@@ -13,9 +16,9 @@ import { InspectorToggle, ListViewMenu } from './list-view-menu'
+ import { TaskActionsMenu } from './task-actions-menu'
+ import { useTaskInspectorState } from './use-task-inspector-state'
+ 
+-// Match the 30px / 24px targets, 4px gaps and capsule padding in both densities.
+-const actionWidth = (count: number, compact: boolean) =>
+-  count * (compact ? 24 : 30) + (count - 1) * 4 + 6
++// Match the button size, 4px gaps and capsule padding.
++const actionWidth = (count: number, buttonSize: number) =>
++  count * buttonSize + (count - 1) * 4 + 6
+ const SEARCH_WIDTH = 230
+ const GROUP_GAP = 8
+ 
+@@ -23,15 +26,16 @@ export function toolbarActionCount(
+   width: number,
+   expanded: boolean,
+   previous = 3,
+-  compact = false
++  compact = false,
++  buttonSize = compact ? 24 : 30
+ ): number {
+-  const searchWidth = expanded ? SEARCH_WIDTH : actionWidth(1, compact)
++  const searchWidth = expanded ? SEARCH_WIDTH : actionWidth(1, buttonSize)
+   for (const count of [3, 2]) {
+     // Reserve 8px before restoring an item so resizing near a threshold is stable.
+     const reserve = count > previous ? 8 : 0
+     if (
+       width >=
+-      actionWidth(count, compact) + GROUP_GAP + searchWidth + reserve
++      actionWidth(count, buttonSize) + GROUP_GAP + searchWidth + reserve
+     )
+       return count
+   }
+@@ -49,6 +53,7 @@ export function DownloadsToolbar({
+   onHideInspector: () => void
+ }) {
+   const compact = useCompactHeader()
++  const buttonSize = useToolbarButtonSize()
+   const { t } = useTranslation()
+   const inspector = useTaskInspectorState(selection, tasks)
+   const rootRef = useRef<HTMLDivElement>(null)
+@@ -81,7 +86,7 @@ export function DownloadsToolbar({
+     // Keep an open menu anchored until it closes. The field can shrink while
+     // a user resizes the window with that menu open.
+     if (viewMenuOpen) return
+-    const next = toolbarActionCount(width, expanded, count, compact)
++    const next = toolbarActionCount(width, expanded, count, compact, buttonSize)
+     if (next === count) return
+     const focused = document.activeElement
+     if (
+@@ -91,7 +96,7 @@ export function DownloadsToolbar({
+       moreRef.current?.focus({ preventScroll: true })
+     }
+     setCount(next)
+-  }, [width, expanded, count, compact, viewMenuOpen])
++  }, [width, expanded, count, compact, buttonSize, viewMenuOpen])
+ 
+   return (
+     <Toolbar
+@@ -129,7 +134,7 @@ export function DownloadsToolbar({
+           80,
+           Math.min(
+             SEARCH_WIDTH,
+-            width - actionWidth(count, compact) - GROUP_GAP
++            width - actionWidth(count, buttonSize) - GROUP_GAP
+           )
+         )}
+       />
+diff --git a/src/renderer/routes/downloads/inspector-inset.ts b/src/renderer/routes/downloads/inspector-inset.ts
+index 6b820a2..257becd 100644
+--- a/src/renderer/routes/downloads/inspector-inset.ts
++++ b/src/renderer/routes/downloads/inspector-inset.ts
+@@ -12,6 +12,7 @@ export interface InspectorInsetInput {
+   footerHeight: number
+   /** Height of the task grid wrapper that owns the scroll region. */
+   gridHeight: number
++  rowHeight?: number
+   maxHeight?: number
+   snap: InspectorSnap
+   open: boolean
+@@ -28,6 +29,7 @@ export function resolveInspectorInset({
+   pageHeight,
+   footerHeight,
+   gridHeight,
++  rowHeight = TASK_ROW_HEIGHT,
+   maxHeight,
+   snap,
+   open,
+@@ -41,6 +43,6 @@ export function resolveInspectorInset({
+   // A drawer tall enough to swallow nearly the whole grid must not push rows
+   // out of reach in the other direction: cap the compensation so the last row
+   // stays visible at the top of the scroll region.
+-  const limit = Math.max(0, gridHeight - TASK_HEADER_HEIGHT - TASK_ROW_HEIGHT)
++  const limit = Math.max(0, gridHeight - TASK_HEADER_HEIGHT - rowHeight)
+   return Math.min(overlap, limit)
+ }
+diff --git a/src/renderer/routes/downloads/inspector/multi-selection-summary.tsx b/src/renderer/routes/downloads/inspector/multi-selection-summary.tsx
+index 7f8a1ab..b0a04ee 100644
+--- a/src/renderer/routes/downloads/inspector/multi-selection-summary.tsx
++++ b/src/renderer/routes/downloads/inspector/multi-selection-summary.tsx
+@@ -10,6 +10,7 @@ import {
+ } from '@shared/utils/media-progress'
+ import { useMemo } from 'react'
+ import { useTranslation } from 'react-i18next'
++import { LABEL_KEY } from '../status-pill'
+ import { getTaskEta, getTaskSpeed } from '../task-column-values'
+ 
+ function Card({
+@@ -145,7 +146,11 @@ export function MultiSelectionSummary({
+         {(Object.entries(agg.counts) as [TaskStatus, number][])
+           .sort((a, b) => b[1] - a[1])
+           .map(([status, n]) => (
+-            <Row key={status} label={status} value={n.toString()} />
++            <Row
++              key={status}
++              label={t(LABEL_KEY[status])}
++              value={n.toString()}
++            />
+           ))}
+       </Card>
+     </div>
+diff --git a/src/renderer/routes/downloads/inspector/peers-tab.tsx b/src/renderer/routes/downloads/inspector/peers-tab.tsx
+index 809448b..352fff8 100644
+--- a/src/renderer/routes/downloads/inspector/peers-tab.tsx
++++ b/src/renderer/routes/downloads/inspector/peers-tab.tsx
+@@ -1,6 +1,7 @@
+ import { VirtualList } from '@renderer/components/desktop-kit/virtual-list/virtual-list'
+ import { useByteFormat } from '@renderer/hooks/use-byte-format'
+ import { useGeoIPStatus } from '@renderer/hooks/use-geoip-status'
++import { useIsMobile } from '@renderer/hooks/use-mobile'
+ import { useTaskPeers } from '@renderer/hooks/use-task-peers'
+ import { countryCodeToFlag, countryName } from '@renderer/lib/country-flag'
+ 
+@@ -23,6 +24,7 @@ const PEER_LIVE_STATUSES = new Set<TaskStatus>([
+ ])
+ 
+ const ROW_HEIGHT = 28
++const PHONE_ROW_HEIGHT = 44
+ // Two grid templates: with vs. without the GeoIP columns. The active
+ // one is chosen at render time by PeersTab so disabled GeoIP doesn't
+ // burn 64px of layout for empty cells.
+@@ -114,8 +116,42 @@ export function PeerRow({ peer, locale, showCountry }: PeerRowProps) {
+   )
+ }
+ 
++/** The columns do not fit on a phone. */
++function PhonePeerRow({ peer }: { peer: TaskPeer }) {
++  const { formatSpeed } = useByteFormat()
++  const speed = (value: number) => (value > 0 ? formatSpeed(value) : '—')
++  return (
++    <div className="flex h-11 flex-col justify-center gap-0.5 border-b border-border/40 px-3 text-xs tabular-nums">
++      <div className="flex items-center gap-2">
++        {peer.country && (
++          <span className="leading-none" aria-hidden="true">
++            {countryCodeToFlag(peer.country.code)}
++          </span>
++        )}
++        <span className="flex min-w-0 flex-1">
++          <span dir="ltr" className="truncate">
++            {peer.ip}
++            <span className="text-muted-foreground">:{peer.port}</span>
++          </span>
++        </span>
++        <span className="shrink-0 text-muted-foreground">
++          {Math.round(peer.progress * 100)}%
++        </span>
++      </div>
++      <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
++        <span className="min-w-0 flex-1 truncate">
++          <bdi>{clientLabel(peer)}</bdi>
++        </span>
++        <span className="shrink-0">↓ {speed(peer.downSpeed)}</span>
++        <span className="shrink-0">↑ {speed(peer.upSpeed)}</span>
++      </div>
++    </div>
++  )
++}
++
+ export function PeersTab({ task }: { task: DownloadTask }) {
+   const { formatSpeed } = useByteFormat()
++  const phone = useIsMobile()
+ 
+   const { t, i18n } = useTranslation()
+   const { peers } = useTaskPeers(task.id, PEER_LIVE_STATUSES.has(task.status))
+@@ -160,7 +196,8 @@ export function PeersTab({ task }: { task: DownloadTask }) {
+             'sticky top-0 z-10 grid shrink-0',
+             showCountry ? GRID_COLS_WITH_GEO : GRID_COLS_BASE,
+             'items-center gap-3 border-b border-border bg-background rounded-t-md',
+-            'px-3 py-1.5 text-[11px] uppercase tracking-wide text-muted-foreground'
++            'px-3 py-1.5 text-[11px] uppercase tracking-wide text-muted-foreground',
++            phone && 'hidden'
+           )}
+         >
+           {showCountry && (
+@@ -193,18 +230,23 @@ export function PeersTab({ task }: { task: DownloadTask }) {
+           </p>
+         ) : (
+           <VirtualList<TaskPeer>
++            key={String(phone)}
+             scrollbar="custom"
+             items={sorted}
+             getId={(p) => p.id}
+-            rowHeight={ROW_HEIGHT}
++            rowHeight={phone ? PHONE_ROW_HEIGHT : ROW_HEIGHT}
+             className="max-h-[200px]"
+-            renderRow={({ item }) => (
+-              <PeerRow
+-                peer={item}
+-                locale={i18n.language}
+-                showCountry={showCountry}
+-              />
+-            )}
++            renderRow={({ item }) =>
++              phone ? (
++                <PhonePeerRow peer={item} />
++              ) : (
++                <PeerRow
++                  peer={item}
++                  locale={i18n.language}
++                  showCountry={showCountry}
++                />
++              )
++            }
+           />
+         )}
+       </div>
+diff --git a/src/renderer/routes/downloads/inspector/remove-tasks-dialog.tsx b/src/renderer/routes/downloads/inspector/remove-tasks-dialog.tsx
+index 9acc5e1..d216977 100644
+--- a/src/renderer/routes/downloads/inspector/remove-tasks-dialog.tsx
++++ b/src/renderer/routes/downloads/inspector/remove-tasks-dialog.tsx
+@@ -106,8 +106,8 @@ export function RemoveTasksDialog({
+       }}
+     >
+       <DialogContent initialFocus={cancelRef} showCloseButton={!busy}>
+-        <DialogHeader>
+-          <DialogTitle>{title}</DialogTitle>
++        <DialogHeader className="pe-8">
++          <DialogTitle className="leading-snug">{title}</DialogTitle>
+         </DialogHeader>
+         <div className="flex items-center gap-2 text-sm">
+           <Checkbox
+diff --git a/src/renderer/routes/downloads/inspector/task-inspector-action-bar.tsx b/src/renderer/routes/downloads/inspector/task-inspector-action-bar.tsx
+index 2b4a74f..874bf39 100644
+--- a/src/renderer/routes/downloads/inspector/task-inspector-action-bar.tsx
++++ b/src/renderer/routes/downloads/inspector/task-inspector-action-bar.tsx
+@@ -33,6 +33,10 @@ import { canRevealTaskFolder } from './can-reveal-task-folder'
+ import { copyTaskUrls } from './task-copy-url'
+ import { useTaskActions } from './use-task-actions'
+ 
++// The buttons need more than one line on a phone. The first ends with "Close".
++const BAR_CLASS_NAME =
++  'flex shrink-0 flex-wrap items-center gap-2 border-b border-border/50 px-4 py-2 max-md:relative max-md:pe-12'
++
+ export interface TaskInspectorActionBarProps {
+   selected: readonly DownloadTask[]
+   onClose: () => void
+@@ -137,7 +141,7 @@ function FinalizingActionBar({
+   const { t } = useTranslation()
+   const reason = t('panel.downloads.action.finalizingTooltip')
+   return (
+-    <div className="flex shrink-0 items-center gap-2 border-b border-border/50 px-4 py-2">
++    <div className={BAR_CLASS_NAME}>
+       <Button size="xs" variant="outline" disabled title={reason}>
+         <PauseIcon />
+         {t('panel.downloads.action.pause')}
+@@ -180,6 +184,7 @@ function FinalizingActionBar({
+       <Button
+         size="icon-xs"
+         variant="ghost"
++        className="max-md:absolute max-md:end-4 max-md:top-2"
+         aria-label={t('common.close')}
+         onClick={onClose}
+       >
+@@ -210,7 +215,7 @@ export function TaskInspectorActionBar({
+   }
+ 
+   return (
+-    <div className="flex shrink-0 items-center gap-2 border-b border-border/50 px-4 py-2">
++    <div className={BAR_CLASS_NAME}>
+       {(actions.pauseCount > 0 || actions.pausing) && (
+         <CountedButton
+           label={t(
+@@ -377,7 +382,7 @@ export function TaskInspectorActionBar({
+       <Button
+         size="icon-xs"
+         variant="ghost"
+-        className="ms-auto"
++        className="ms-auto max-md:absolute max-md:end-4 max-md:top-2"
+         aria-label={t('common.close')}
+         onClick={onClose}
+       >
+diff --git a/src/renderer/routes/downloads/inspector/trackers-tab.tsx b/src/renderer/routes/downloads/inspector/trackers-tab.tsx
+index 676210b..1892090 100644
+--- a/src/renderer/routes/downloads/inspector/trackers-tab.tsx
++++ b/src/renderer/routes/downloads/inspector/trackers-tab.tsx
+@@ -502,7 +502,7 @@ function TrackerRow({ row, onDelete, t }: TrackerRowProps) {
+         'border-b border-border/40 last:border-b-0'
+       )}
+     >
+-      <span className="truncate text-foreground" title={row.url}>
++      <span dir="ltr" className="truncate text-foreground" title={row.url}>
+         {row.url}
+       </span>
+       {row.deletable ? (
+@@ -510,7 +510,7 @@ function TrackerRow({ row, onDelete, t }: TrackerRowProps) {
+           size="icon-xs"
+           variant="ghost"
+           aria-label={t('panel.downloads.inspector.trackers.action.delete')}
+-          className="opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100"
++          className="opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100"
+           onClick={() => onDelete(row.url)}
+         >
+           <RemoveIcon className="size-3.5" />
+diff --git a/src/renderer/routes/downloads/list-view-menu.tsx b/src/renderer/routes/downloads/list-view-menu.tsx
+index 3ee2274..ed19976 100644
+--- a/src/renderer/routes/downloads/list-view-menu.tsx
++++ b/src/renderer/routes/downloads/list-view-menu.tsx
+@@ -1,4 +1,9 @@
+-import { ColumnsIcon, InfoIcon } from '@renderer/components/icons'
++import {
++  ChevronDownIcon,
++  ChevronUpIcon,
++  ColumnsIcon,
++  InfoIcon,
++} from '@renderer/components/icons'
+ import {
+   DropdownMenu,
+   DropdownMenuCheckboxItem,
+@@ -15,6 +20,7 @@ import {
+   DropdownMenuSubTrigger,
+   DropdownMenuTrigger,
+ } from '@renderer/components/ui/dropdown-menu'
++import { useIsMobile } from '@renderer/hooks/use-mobile'
+ import type { Ref } from 'react'
+ import { useTranslation } from 'react-i18next'
+ import { DownloadsToolbarButton } from './downloads-toolbar-button'
+@@ -59,12 +65,72 @@ export function ColumnVisibilityItems() {
+   )
+ }
+ 
+-export function ListViewMenuItems() {
++function SortItems() {
+   const { t } = useTranslation()
+   const sort = useDownloadsSort((state) => state.sort)
+   const setSort = useDownloadsSort((state) => state.setSort)
+-  const resetSort = useDownloadsSort((state) => state.resetSort)
+   const effective = sort ?? DEFAULT_TASK_SORT
++  return (
++    <>
++      <DropdownMenuRadioGroup
++        value={effective.column}
++        onValueChange={(column) =>
++          setSort(nextTaskSort(null, column as TaskSortColumn))
++        }
++      >
++        {TASK_SORT_COLUMNS.map((column) => (
++          <DropdownMenuRadioItem key={column} value={column}>
++            {t(`panel.downloads.column.${column}`)}
++          </DropdownMenuRadioItem>
++        ))}
++      </DropdownMenuRadioGroup>
++      <DropdownMenuSeparator />
++      <DropdownMenuRadioGroup
++        value={effective.direction}
++        onValueChange={(direction) =>
++          setSort({
++            column: effective.column,
++            direction: direction as 'asc' | 'desc',
++          })
++        }
++      >
++        <DropdownMenuRadioItem value="asc">
++          {t('panel.downloads.view.ascending')}
++        </DropdownMenuRadioItem>
++        <DropdownMenuRadioItem value="desc">
++          {t('panel.downloads.view.descending')}
++        </DropdownMenuRadioItem>
++      </DropdownMenuRadioGroup>
++    </>
++  )
++}
++
++/** On a phone, in place of the column headers. */
++export function SortMenu() {
++  const { t } = useTranslation()
++  const sort = useDownloadsSort((state) => state.sort) ?? DEFAULT_TASK_SORT
++  const column = t(`panel.downloads.column.${sort.column}`)
++  const SortIcon = sort.direction === 'asc' ? ChevronUpIcon : ChevronDownIcon
++  return (
++    <DropdownMenu>
++      <DropdownMenuTrigger
++        aria-label={`${t('panel.downloads.view.sortBy')} ${t(`panel.downloads.sort.${sort.direction}`, { column })}`}
++        className="flex h-9 w-full items-center gap-1 px-2 font-semibold text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
++      >
++        {column}
++        <SortIcon aria-hidden="true" className="size-3" />
++      </DropdownMenuTrigger>
++      <DropdownMenuContent align="start" data-menu-density="compact">
++        <SortItems />
++      </DropdownMenuContent>
++    </DropdownMenu>
++  )
++}
++
++export function ListViewMenuItems() {
++  const { t } = useTranslation()
++  const phone = useIsMobile()
++  const resetSort = useDownloadsSort((state) => state.resetSort)
+   return (
+     <>
+       <DropdownMenuSub>
+@@ -72,42 +138,18 @@ export function ListViewMenuItems() {
+           {t('panel.downloads.view.sortBy')}
+         </DropdownMenuSubTrigger>
+         <DropdownMenuSubContent data-menu-density="compact">
+-          <DropdownMenuRadioGroup
+-            value={effective.column}
+-            onValueChange={(column) =>
+-              setSort(nextTaskSort(null, column as TaskSortColumn))
+-            }
+-          >
+-            {TASK_SORT_COLUMNS.map((column) => (
+-              <DropdownMenuRadioItem key={column} value={column}>
+-                {t(`panel.downloads.column.${column}`)}
+-              </DropdownMenuRadioItem>
+-            ))}
+-          </DropdownMenuRadioGroup>
+-          <DropdownMenuSeparator />
+-          <DropdownMenuRadioGroup
+-            value={effective.direction}
+-            onValueChange={(direction) =>
+-              setSort({
+-                column: effective.column,
+-                direction: direction as 'asc' | 'desc',
+-              })
+-            }
+-          >
+-            <DropdownMenuRadioItem value="asc">
+-              {t('panel.downloads.view.ascending')}
+-            </DropdownMenuRadioItem>
+-            <DropdownMenuRadioItem value="desc">
+-              {t('panel.downloads.view.descending')}
+-            </DropdownMenuRadioItem>
+-          </DropdownMenuRadioGroup>
++          <SortItems />
+         </DropdownMenuSubContent>
+       </DropdownMenuSub>
+       <DropdownMenuItem onClick={resetSort}>
+         {t('panel.downloads.sort.reset')}
+       </DropdownMenuItem>
+-      <DropdownMenuSeparator />
+-      <ColumnVisibilityItems />
++      {!phone && (
++        <>
++          <DropdownMenuSeparator />
++          <ColumnVisibilityItems />
++        </>
++      )}
+     </>
+   )
+ }
 diff --git a/src/renderer/routes/downloads/nat-badge.tsx b/src/renderer/routes/downloads/nat-badge.tsx
 index 23edcb9..96b3320 100644
 --- a/src/renderer/routes/downloads/nat-badge.tsx
@@ -301,6 +2371,570 @@ index 23edcb9..96b3320 100644
  }
  
  function ElectronNatBadge() {
+diff --git a/src/renderer/routes/downloads/status-pill.tsx b/src/renderer/routes/downloads/status-pill.tsx
+index 065e236..f285fb8 100644
+--- a/src/renderer/routes/downloads/status-pill.tsx
++++ b/src/renderer/routes/downloads/status-pill.tsx
+@@ -1,4 +1,5 @@
+ import { toast } from '@renderer/components/ui/toast'
++import { useAndroidWaiting } from '@renderer/lib/android-waiting'
+ import { openTaskSelection } from '@renderer/lib/open-task-selection'
+ import {
+   taskOutputPath,
+@@ -17,7 +18,7 @@ import {
+ } from '@shared/utils/media-progress'
+ import { useTranslation } from 'react-i18next'
+ 
+-const LABEL_KEY: Record<TaskStatus, string> = {
++export const LABEL_KEY: Record<TaskStatus, string> = {
+   [TaskStatus.Queued]: 'panel.downloads.status.queued',
+   [TaskStatus.FetchingMetadata]: 'panel.downloads.status.fetchingMetadata',
+   [TaskStatus.MetadataReady]: 'panel.downloads.status.metadataReady',
+@@ -30,6 +31,11 @@ const LABEL_KEY: Record<TaskStatus, string> = {
+   [TaskStatus.Removed]: 'panel.downloads.status.error',
+ }
+ 
++const WAITING_KEY = {
++  internet: 'android.waitingForInternet',
++  wifi: 'android.waitingForWifi',
++}
++
+ export function StatusPill({
+   status,
+   actionable = false,
+@@ -53,18 +59,23 @@ export function StatusPill({
+       : false
+   )
+   const isOutputMissing = outputMissing ?? storeMissing
++  const waitsFor = useAndroidWaiting(task?.id)
+   const tone = getStatusTone(
+     isOutputMissing
+       ? TaskStatus.Paused
+-      : task && isMediaProcessing(task)
+-        ? TaskStatus.Finalizing
+-        : status
++      : waitsFor
++        ? TaskStatus.Queued
++        : task && isMediaProcessing(task)
++          ? TaskStatus.Finalizing
++          : status
+   )
+   const phase = task && mediaSelectionPhase(task)
+   const label = isOutputMissing
+     ? 'panel.downloads.status.outputMissing'
+-    : (task && (mediaSelectionLabel(task) || getMediaPhaseLabel(task))) ||
+-      LABEL_KEY[status]
++    : waitsFor
++      ? WAITING_KEY[waitsFor]
++      : (task && (mediaSelectionLabel(task) || getMediaPhaseLabel(task))) ||
++        LABEL_KEY[status]
+   const clickable =
+     !isOutputMissing &&
+     actionable &&
+diff --git a/src/renderer/routes/downloads/task-actions-menu.tsx b/src/renderer/routes/downloads/task-actions-menu.tsx
+index b192ad7..dd05399 100644
+--- a/src/renderer/routes/downloads/task-actions-menu.tsx
++++ b/src/renderer/routes/downloads/task-actions-menu.tsx
+@@ -593,6 +593,15 @@ export function TaskActionsMenu({
+     </Fragment>
+   ))
+   const presentation = useExitSnapshot(menuOpen, items)
++  const selectRow = (target: EventTarget | null) => {
++    const row = (target as Element).closest<HTMLElement>('[data-task-id]')
++    if (!row?.dataset.taskId) return
++    const state = selection.getState()
++    if (!state.selectedIds.has(row.dataset.taskId))
++      state.select(row.dataset.taskId)
++    state.focus(row.dataset.taskId)
++    prepare()
++  }
+   if (children)
+     return (
+       <>
+@@ -600,9 +609,11 @@ export function TaskActionsMenu({
+         {storage}
+         <ContextMenu
+           open={menuOpen}
+-          onOpenChange={(open) => {
++          onOpenChange={(open, { event }) => {
+             if (open) prepare()
+             else setTargetIds(null)
++            // A long press opens the menu without a context menu event.
++            if (open && event.type === 'touchstart') selectRow(event.target)
+             setMenuOpen(open)
+           }}
+         >
+@@ -610,17 +621,7 @@ export function TaskActionsMenu({
+             render={children}
+             onKeyDownCapture={handleShortcut}
+             onCopyCapture={handleCopy}
+-            onContextMenuCapture={(event) => {
+-              const row = (event.target as Element).closest<HTMLElement>(
+-                '[data-task-id]'
+-              )
+-              if (!row?.dataset.taskId) return
+-              const state = selection.getState()
+-              if (!state.selectedIds.has(row.dataset.taskId))
+-                state.select(row.dataset.taskId)
+-              state.focus(row.dataset.taskId)
+-              prepare()
+-            }}
++            onContextMenuCapture={(event) => selectRow(event.target)}
+           />
+           <ContextMenuContent
+             onKeyDownCapture={handleShortcut}
+diff --git a/src/renderer/routes/downloads/task-column-header.tsx b/src/renderer/routes/downloads/task-column-header.tsx
+index 126cced..8ed486b 100644
+--- a/src/renderer/routes/downloads/task-column-header.tsx
++++ b/src/renderer/routes/downloads/task-column-header.tsx
+@@ -13,10 +13,11 @@ import { useTranslation } from 'react-i18next'
+ import {
+   defaultTaskColumns,
+   TASK_COLUMNS,
++  TASK_PHONE_GRID_STYLE,
+   type TaskColumn,
+   taskGridStyle,
+ } from './columns'
+-import { ColumnVisibilityItems } from './list-view-menu'
++import { ColumnVisibilityItems, SortMenu } from './list-view-menu'
+ import {
+   DEFAULT_TASK_SORT,
+   nextTaskSort,
+@@ -29,6 +30,8 @@ export interface TaskColumnHeaderProps {
+   sort: TaskSort
+   onSort: (column: TaskSortColumn) => void
+   columns?: TaskColumn[]
++  /** Offers the sorting in a menu instead of columns. */
++  phone?: boolean
+   headerCheckbox: {
+     checked: boolean
+     indeterminate: boolean
+@@ -40,6 +43,7 @@ export function TaskColumnHeader({
+   sort,
+   onSort,
+   columns = defaultTaskColumns(),
++  phone = false,
+   headerCheckbox,
+ }: TaskColumnHeaderProps) {
+   const { t } = useTranslation()
+@@ -49,7 +53,7 @@ export function TaskColumnHeader({
+   const dragging = useRef<TaskSortColumn | null>(null)
+   const effectiveSort = sort ?? DEFAULT_TASK_SORT
+   return (
+-    <ContextMenu>
++    <ContextMenu disabled={phone}>
+       <ContextMenuTrigger
+         render={
+           // biome-ignore lint/a11y/useSemanticElements: Virtualized rows use CSS grids within a scrolling div.
+@@ -58,7 +62,7 @@ export function TaskColumnHeader({
+             tabIndex={-1}
+             aria-rowindex={1}
+             className="sticky top-0 z-10 grid h-9 shrink-0 items-center border-b border-border bg-background px-1 text-xs font-medium text-muted-foreground"
+-            style={taskGridStyle(columns)}
++            style={phone ? TASK_PHONE_GRID_STYLE : taskGridStyle(columns)}
+           />
+         }
+       >
+@@ -79,7 +83,13 @@ export function TaskColumnHeader({
+             className="relative before:absolute before:-inset-2.5"
+           />
+         </div>
+-        {columns.map((column, index) => {
++        {phone && (
++          // biome-ignore lint/a11y/useSemanticElements: Column headers belong to the virtual ARIA grid.
++          <div role="columnheader" tabIndex={-1} aria-colindex={2}>
++            <SortMenu />
++          </div>
++        )}
++        {(phone ? [] : columns).map((column, index) => {
+           const id = column.id
+           const active = effectiveSort.column === id
+           const speedColumn = id === 'down' || id === 'up'
+diff --git a/src/renderer/routes/downloads/task-inspector-drawer.tsx b/src/renderer/routes/downloads/task-inspector-drawer.tsx
+index 0252619..9079f05 100644
+--- a/src/renderer/routes/downloads/task-inspector-drawer.tsx
++++ b/src/renderer/routes/downloads/task-inspector-drawer.tsx
+@@ -26,6 +26,7 @@ import {
+   TabsTrigger,
+ } from '@renderer/components/ui/tabs'
+ import { LegacyFreshDownload } from '@renderer/features/legacy-import/legacy-fresh-download'
++import { useIsMobile } from '@renderer/hooks/use-mobile'
+ import { createTaskInspectorActivitySnapshotCache } from '@renderer/hooks/use-task-inspector-activity'
+ import { revealTaskFolder } from '@renderer/lib/open-task-file'
+ import { transport } from '@renderer/lib/transport'
+@@ -71,6 +72,7 @@ export function TaskInspectorDrawer({
+   onDismiss,
+ }: TaskInspectorDrawerProps) {
+   const { t } = useTranslation()
++  const phone = useIsMobile()
+   const { selected, open } = useTaskInspectorState(selection, tasks)
+   const visible = useDownloadsView((state) => state.inspectorVisible)
+   const snap = useDownloadsView((s) => s.inspectorSnap)
+@@ -101,6 +103,14 @@ export function TaskInspectorDrawer({
+     onDismiss?.()
+     useDownloadsView.getState().setInspectorVisible(false)
+   }, [onDismiss])
++  const onClosed = () => {
++    if (!phone) return
++    // A finger makes the details small before it closes them.
++    if (snap === 'compact') setSnap('medium')
++    // A tap only showed the details. The task must not stay selected, or the
++    // next action would unexpectedly include it.
++    if (single) selection.getState().clearSelection()
++  }
+   const activeSubtab =
+     (subtab === 'pieces' && !showPieces) ||
+     ((subtab === 'peers' || subtab === 'trackers') && !isBt)
+@@ -116,6 +126,7 @@ export function TaskInspectorDrawer({
+       snap={snap}
+       onSnapChange={setSnap}
+       onClose={onClose}
++      onClosed={onClosed}
+       title={t('panel.downloads.view.inspector')}
+       resizeLabel={t('panel.downloads.view.resizeInspector')}
+       renderHeader={(resizeHandle) => (
+@@ -146,7 +157,10 @@ export function TaskInspectorDrawer({
+                       >
+                         {single.type.toUpperCase()}
+                       </Badge>
+-                      <span className="min-w-0 truncate text-sm font-medium">
++                      <span
++                        dir="auto"
++                        className="min-w-0 truncate text-sm font-medium"
++                      >
+                         {single.name}
+                       </span>
+                     </div>
+@@ -182,10 +196,10 @@ export function TaskInspectorDrawer({
+                   value={activeSubtab}
+                   onValueChange={(v) => setSubtab(v as InspectorTab)}
+                 >
+-                  <TabsList className="mb-1 bg-tab-background">
++                  <TabsList className="mb-1 bg-tab-background max-md:w-full">
+                     <TabsTrigger
+                       value="overview"
+-                      className="text-xs px-5"
++                      className="text-xs px-5 max-md:px-0"
+                       aria-label={t('panel.downloads.inspector.tab.overview')}
+                       title={t('panel.downloads.inspector.tab.overview')}
+                     >
+@@ -193,7 +207,7 @@ export function TaskInspectorDrawer({
+                     </TabsTrigger>
+                     <TabsTrigger
+                       value="files"
+-                      className="text-xs px-5"
++                      className="text-xs px-5 max-md:px-0"
+                       aria-label={t('panel.downloads.inspector.tab.files')}
+                       title={t('panel.downloads.inspector.tab.files')}
+                     >
+@@ -202,7 +216,7 @@ export function TaskInspectorDrawer({
+                     {showPieces && (
+                       <TabsTrigger
+                         value="pieces"
+-                        className="text-xs px-5"
++                        className="text-xs px-5 max-md:px-0"
+                         aria-label={t('panel.downloads.inspector.tab.pieces')}
+                         title={t('panel.downloads.inspector.tab.pieces')}
+                       >
+@@ -212,7 +226,7 @@ export function TaskInspectorDrawer({
+                     {isBt && (
+                       <TabsTrigger
+                         value="peers"
+-                        className="text-xs px-5"
++                        className="text-xs px-5 max-md:px-0"
+                         aria-label={t('panel.downloads.inspector.tab.peers')}
+                         title={t('panel.downloads.inspector.tab.peers')}
+                       >
+@@ -222,7 +236,7 @@ export function TaskInspectorDrawer({
+                     {isBt && (
+                       <TabsTrigger
+                         value="trackers"
+-                        className="text-xs px-5"
++                        className="text-xs px-5 max-md:px-0"
+                         aria-label={t('panel.downloads.inspector.tab.trackers')}
+                         title={t('panel.downloads.inspector.tab.trackers')}
+                       >
+@@ -231,7 +245,7 @@ export function TaskInspectorDrawer({
+                     )}
+                     <TabsTrigger
+                       value="activity"
+-                      className="text-xs px-5"
++                      className="text-xs px-5 max-md:px-0"
+                       aria-label={t('panel.downloads.inspector.tab.activity')}
+                       title={t('panel.downloads.inspector.tab.activity')}
+                     >
+diff --git a/src/renderer/routes/downloads/task-list-panel.tsx b/src/renderer/routes/downloads/task-list-panel.tsx
+index 20a65f7..6435163 100644
+--- a/src/renderer/routes/downloads/task-list-panel.tsx
++++ b/src/renderer/routes/downloads/task-list-panel.tsx
+@@ -9,13 +9,18 @@ import { MarqueeOverlay } from '@renderer/components/desktop-kit/marquee-selecti
+ import type { SelectionStore } from '@renderer/components/desktop-kit/selection/types'
+ import { VirtualList } from '@renderer/components/desktop-kit/virtual-list/virtual-list'
+ import { useIpcEvent } from '@renderer/hooks/use-ipc-event'
++import { useIsMobile } from '@renderer/hooks/use-mobile'
+ import { taskOutputPath } from '@renderer/lib/task-output-missing'
+ import { transport } from '@renderer/lib/transport'
+ import { Events } from '@shared/protocol/events'
+ import type { DownloadTask } from '@shared/types/task'
+ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+ import { useTranslation } from 'react-i18next'
+-import { TASK_HEADER_HEIGHT, TASK_ROW_HEIGHT } from './columns'
++import {
++  TASK_HEADER_HEIGHT,
++  TASK_PHONE_ROW_HEIGHT,
++  TASK_ROW_HEIGHT,
++} from './columns'
+ import { EmptyTasks } from './empty-tasks'
+ import type { DownloadsTab } from './filter'
+ import { sortTasks } from './sort'
+@@ -52,6 +57,7 @@ export function TaskListPanel({
+   missingOutputs,
+ }: TaskListPanelProps) {
+   const { t, i18n } = useTranslation()
++  const phone = useIsMobile()
+   const sort = useDownloadsSort((state) => state.sort)
+   const toggleSort = useDownloadsSort((state) => state.toggleSort)
+   const allColumns = useDownloadsView((state) => state.columns)
+@@ -104,7 +110,7 @@ export function TaskListPanel({
+     items: displayed,
+     getId,
+     getText,
+-    rowHeight: TASK_ROW_HEIGHT,
++    rowHeight: phone ? TASK_PHONE_ROW_HEIGHT : TASK_ROW_HEIGHT,
+     headerHeight: TASK_HEADER_HEIGHT,
+     store: selection,
+     nativeSelection: true,
+@@ -160,6 +166,22 @@ export function TaskListPanel({
+     }
+   }, [])
+ 
++  const openDetails = (id: string) => {
++    selection.getState().select(id)
++    const task = tasks.find((t) => t.id === id)
++    if (
++      task &&
++      mediaSelectionPhase(task) &&
++      task.status === TaskStatus.MetadataReady
++    ) {
++      void openTaskSelection(task).catch(() =>
++        toast.add({ type: 'error', title: t('mediaPicker.failed') })
++      )
++      return
++    }
++    useDownloadsView.getState().setInspectorVisible(true)
++  }
++
+   if (tasks.length === 0)
+     return (
+       <TaskActionsMenu tasks={tasks} selection={selection}>
+@@ -183,7 +205,7 @@ export function TaskListPanel({
+         aria-label={t('panel.downloads.title')}
+         aria-multiselectable="true"
+         aria-rowcount={displayed.length + 1}
+-        aria-colcount={columns.length + 1}
++        aria-colcount={phone ? 2 : columns.length + 1}
+         aria-activedescendant={
+           focusedId ? `${prefix}-${encodeURIComponent(focusedId)}` : undefined
+         }
+@@ -289,6 +311,10 @@ export function TaskListPanel({
+             selection.getState().clearSelection()
+           }
+         }}
++        onClick={() => {
++          // A finger has no double click.
++          if (phone && lastClickedId.current) openDetails(lastClickedId.current)
++        }}
+         onDoubleClick={(event) => {
+           const target = event.target as Element
+           const id =
+@@ -302,26 +328,16 @@ export function TaskListPanel({
+             target.closest(TASK_LIST_CONTROL_SELECTOR) ||
+             !id ||
+             id !== lastClickedId.current ||
+-            !tasks.some((task) => task.id === id)
++            !tasks.some((task) => task.id === id) ||
++            phone
+           )
+             return
+-          selection.getState().select(id)
+-          const task = tasks.find((t) => t.id === id)
+-          if (
+-            task &&
+-            mediaSelectionPhase(task) &&
+-            task.status === TaskStatus.MetadataReady
+-          ) {
+-            void openTaskSelection(task).catch(() =>
+-              toast.add({ type: 'error', title: t('mediaPicker.failed') })
+-            )
+-            return
+-          }
+-          useDownloadsView.getState().setInspectorVisible(true)
++          openDetails(id)
+         }}
+         className="downloads-task-grid relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-md border border-border outline-none"
+       >
+         <VirtualList
++          key={phone ? 'lines' : 'columns'}
+           ref={listRef}
+           {...listProps}
+           scrollbar="custom"
+@@ -335,6 +351,7 @@ export function TaskListPanel({
+           renderHeader={() => (
+             <TaskColumnHeader
+               columns={columns}
++              phone={phone}
+               sort={sort}
+               onSort={toggleSort}
+               headerCheckbox={headerCheckbox}
+@@ -351,6 +368,7 @@ export function TaskListPanel({
+                   missingOutputs?.get(item.id) === outputPath
+                 }
+                 columns={columns}
++                phone={phone}
+                 index={index}
+                 rowProps={getRowProps(index)}
+               />
+diff --git a/src/renderer/routes/downloads/task-row.tsx b/src/renderer/routes/downloads/task-row.tsx
+index 32aa898..a35b467 100644
+--- a/src/renderer/routes/downloads/task-row.tsx
++++ b/src/renderer/routes/downloads/task-row.tsx
+@@ -11,6 +11,7 @@ import { useTranslation } from 'react-i18next'
+ import {
+   defaultTaskColumns,
+   TASK_COLUMNS,
++  TASK_PHONE_GRID_STYLE,
+   type TaskColumn,
+   taskGridStyle,
+ } from './columns'
+@@ -34,6 +35,8 @@ export interface TaskRowProps {
+   columns?: TaskColumn[]
+   index?: number
+   id?: string
++  /** Lines below each other instead of columns. */
++  phone?: boolean
+   rowProps: {
+     selected: boolean
+     focused: boolean
+@@ -49,6 +52,7 @@ function TaskRowBase({
+   columns = defaultTaskColumns(),
+   index = 0,
+   id,
++  phone = false,
+ }: TaskRowProps) {
+   const { formatBytes, formatSpeed } = useByteFormat()
+   const { t, i18n } = useTranslation()
+@@ -164,8 +168,11 @@ function TaskRowBase({
+       onClick={rowProps.onClick}
+       onKeyDown={() => {}}
+       title={failure?.technicalDetail ?? undefined}
+-      className="downloads-task-row grid h-9 cursor-default select-none items-center px-1 text-xs"
+-      style={taskGridStyle(columns)}
++      className={cn(
++        'downloads-task-row grid cursor-default select-none items-center px-1 text-xs',
++        phone ? 'h-16' : 'h-9'
++      )}
++      style={phone ? TASK_PHONE_GRID_STYLE : taskGridStyle(columns)}
+     >
+       {/* biome-ignore lint/a11y/useSemanticElements: Selection belongs to the virtual ARIA grid. */}
+       <div
+@@ -184,7 +191,41 @@ function TaskRowBase({
+           className="relative before:absolute before:-inset-2.5"
+         />
+       </div>
+-      {columns.map((column, columnIndex) => (
++      {phone && (
++        // biome-ignore lint/a11y/useSemanticElements: Grid cells belong to virtual rows rather than a native table.
++        <div
++          tabIndex={-1}
++          role="gridcell"
++          aria-colindex={2}
++          className="min-w-0 px-2 text-[11px] leading-4 text-muted-foreground tabular-nums"
++        >
++          <div className="flex items-center gap-2">
++            <div className="min-w-0 flex-1 text-[13px] leading-5 text-foreground">
++              {cells.name}
++            </div>
++            {cells.status}
++          </div>
++          {task.status !== TaskStatus.Completed &&
++            !mediaSelectionPhase(task) &&
++            cells.progress}
++          <div className="flex gap-3">
++            {failure ? (
++              <span className="min-w-0 flex-1 truncate">{failure.reason}</span>
++            ) : (
++              <>
++                <span className="flex-1">
++                  <bdi>{cells.size}</bdi>
++                </span>
++                <bdi>{cells.down ?? cells.up}</bdi>
++                {task.status === TaskStatus.Completed
++                  ? cells.finishedAt
++                  : cells.eta && <bdi>{cells.eta}</bdi>}
++              </>
++            )}
++          </div>
++        </div>
++      )}
++      {(phone ? [] : columns).map((column, columnIndex) => (
+         // biome-ignore lint/a11y/useSemanticElements: Grid cells belong to virtual rows rather than a native table.
+         <div
+           key={column.id}
+diff --git a/src/renderer/routes/plugins/components/overview-section.tsx b/src/renderer/routes/plugins/components/overview-section.tsx
+index 884904d..dab5bc0 100644
+--- a/src/renderer/routes/plugins/components/overview-section.tsx
++++ b/src/renderer/routes/plugins/components/overview-section.tsx
+@@ -41,7 +41,7 @@ export function OverviewSection({ plugin, manifest, onJumpToLogs }: Props) {
+   return (
+     <div className="w-full space-y-4">
+       <div className="rounded-lg border bg-card p-4 shadow-none space-y-2">
+-        <div className="flex items-start justify-between gap-3">
++        <div className="flex items-start justify-between gap-3 max-md:flex-col">
+           <div className="grid min-w-0 grid-cols-[54px_minmax(0,1fr)] items-start gap-3">
+             <PluginAvatar plugin={manifest} size={54} />
+             <div>
+@@ -81,7 +81,7 @@ export function OverviewSection({ plugin, manifest, onJumpToLogs }: Props) {
+             </a>
+           </div>
+         )}
+-        <p className="text-sm leading-none text-muted-foreground">
++        <p className="text-sm leading-normal text-muted-foreground">
+           {audience.plain}
+         </p>
+         <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+diff --git a/src/renderer/routes/plugins/components/plugin-card.tsx b/src/renderer/routes/plugins/components/plugin-card.tsx
+index c91e46b..6afacc4 100644
+--- a/src/renderer/routes/plugins/components/plugin-card.tsx
++++ b/src/renderer/routes/plugins/components/plugin-card.tsx
+@@ -81,8 +81,10 @@ export function PluginCard({ plugin, hasSchema }: Props) {
+       <div className="grid grid-cols-[40px_1fr_auto] items-start gap-3">
+         <PluginAvatar plugin={plugin} size={40} />
+         <div className="min-w-0">
+-          <h3 className="flex items-center gap-2 truncate text-sm font-medium leading-5">
+-            {plugin.name}
++          <h3 className="flex items-center gap-2 text-sm font-medium leading-5">
++            <span dir="auto" className="min-w-0 truncate">
++              {plugin.name}
++            </span>
+             <PluginStatusDot
+               status={plugin.status}
+               enabled={plugin.enabled && !plugin.security}
+diff --git a/src/renderer/routes/plugins/components/registry-plugin-card.tsx b/src/renderer/routes/plugins/components/registry-plugin-card.tsx
+index 73bd520..8823996 100644
+--- a/src/renderer/routes/plugins/components/registry-plugin-card.tsx
++++ b/src/renderer/routes/plugins/components/registry-plugin-card.tsx
+@@ -38,7 +38,10 @@ export function RegistryPluginCard({ entry }: Props) {
+         <PluginAvatar plugin={{ id: entry.id, name, icon: entry.icon }} />
+         <div className="min-w-0 flex-1">
+           <div className="flex items-center gap-2">
+-            <h3 className="truncate text-sm font-semibold tracking-tight">
++            <h3
++              dir="auto"
++              className="truncate text-sm font-semibold tracking-tight"
++            >
+               {name}
+             </h3>
+             {entry.featured && (
 diff --git a/src/renderer/routes/plugins/plugin-detail-page.tsx b/src/renderer/routes/plugins/plugin-detail-page.tsx
 index a5de731..baeb24b 100644
 --- a/src/renderer/routes/plugins/plugin-detail-page.tsx
@@ -350,6 +2984,52 @@ index a5de731..baeb24b 100644
                  listEntry.source?.type === 'builtin-update' && (
                    <Tooltip>
                      <TooltipTrigger
+diff --git a/src/renderer/routes/settings/cards/compact-limit-input.tsx b/src/renderer/routes/settings/cards/compact-limit-input.tsx
+index fe04bbf..0f22987 100644
+--- a/src/renderer/routes/settings/cards/compact-limit-input.tsx
++++ b/src/renderer/routes/settings/cards/compact-limit-input.tsx
+@@ -182,7 +182,7 @@ export const CompactLimitInput = forwardRef<
+             <SelectTrigger
+               size="sm"
+               aria-label={unitLabel}
+-              className="h-7 w-13 shrink-0 justify-end gap-0.5 border-0 px-0.5 text-[11px] shadow-none [&_svg]:size-3"
++              className="h-7 w-auto min-w-13 shrink-0 justify-end gap-0.5 border-0 px-0.5 text-[11px] shadow-none [&_svg]:size-3"
+             >
+               <SelectValue />
+             </SelectTrigger>
+diff --git a/src/renderer/routes/settings/cards/engine-tuning-section.tsx b/src/renderer/routes/settings/cards/engine-tuning-section.tsx
+index 86460ab..271cae3 100644
+--- a/src/renderer/routes/settings/cards/engine-tuning-section.tsx
++++ b/src/renderer/routes/settings/cards/engine-tuning-section.tsx
+@@ -1,6 +1,9 @@
+ import { PresetChips } from '@renderer/components/settings-kit/preset-chips'
+ import { SettingsSelectField } from '@renderer/components/settings-kit/settings-fields'
+-import { SettingsFormRow } from '@renderer/components/settings-kit/settings-form-row'
++import {
++  SettingsFormRow,
++  settingsRowClassName,
++} from '@renderer/components/settings-kit/settings-form-row'
+ import { SettingsSelectTrigger } from '@renderer/components/settings-kit/settings-select-trigger'
+ import {
+   FormControl,
+@@ -210,7 +213,7 @@ export function UserAgentSection({
+       name="engine.userAgent"
+       render={({ field }) => (
+         <FormItem className="space-y-2">
+-          <div className="flex items-start justify-between gap-4">
++          <div className={settingsRowClassName}>
+             <div className="space-y-1">
+               <FormLabel>
+                 {t('settings.downloads.reliability.userAgent')}
+@@ -220,7 +223,7 @@ export function UserAgentSection({
+               </FormDescription>
+             </div>
+             <FormControl>
+-              <Input {...field} className="w-64 h-8" />
++              <Input {...field} dir="ltr" className="w-64 h-8" />
+             </FormControl>
+           </div>
+           <FormMessage className="text-xs" />
 diff --git a/src/renderer/routes/settings/cards/general-dialog.tsx b/src/renderer/routes/settings/cards/general-dialog.tsx
 index 4c31f0e..5d58f59 100644
 --- a/src/renderer/routes/settings/cards/general-dialog.tsx
@@ -401,6 +3081,37 @@ index 4c31f0e..5d58f59 100644
        <SettingsSelectField
          control={form.control}
          name="notificationBadgeStyle"
+diff --git a/src/renderer/routes/settings/cards/integration/cli-tool-section.tsx b/src/renderer/routes/settings/cards/integration/cli-tool-section.tsx
+index 3b2186a..b1de68f 100644
+--- a/src/renderer/routes/settings/cards/integration/cli-tool-section.tsx
++++ b/src/renderer/routes/settings/cards/integration/cli-tool-section.tsx
+@@ -180,7 +180,7 @@ export function CliToolSection() {
+   return (
+     <Card className="gap-3 py-4 shadow-none">
+       <CardHeader className="gap-1 px-4">
+-        <div className="flex min-w-0 items-center gap-2">
++        <div className="flex min-w-0 items-center gap-2 max-md:flex-wrap">
+           <CardTitle>{t('settings.integration.cli.tool.title')}</CardTitle>
+           <span className="shrink-0" role="status" aria-live="polite">
+             <Badge variant={badgeVariant(status.phase)}>
+@@ -222,7 +222,7 @@ export function CliToolSection() {
+ 
+       <CardContent className="flex flex-col gap-3 px-4">
+         <ButtonGroup className="w-full">
+-          <ButtonGroup className="min-w-0 flex-1">
++          <ButtonGroup dir="ltr" className="min-w-0 flex-1">
+             <Select
+               items={managerItems}
+               value={selectedManager}
+@@ -233,7 +233,7 @@ export function CliToolSection() {
+             >
+               <SelectTrigger
+                 size="sm"
+-                className="w-32 font-mono"
++                className="w-32 font-mono max-md:w-24"
+                 aria-label={t('settings.integration.cli.tool.managerLabel')}
+               >
+                 <SelectValue />
 diff --git a/src/renderer/routes/settings/cards/integration/integration-dialog.tsx b/src/renderer/routes/settings/cards/integration/integration-dialog.tsx
 index e5ebbbc..8f7d0b2 100644
 --- a/src/renderer/routes/settings/cards/integration/integration-dialog.tsx
@@ -426,6 +3137,136 @@ index e5ebbbc..8f7d0b2 100644
                      <MediaToolsSection />
                    </section>
                  </fieldset>
+diff --git a/src/renderer/routes/settings/cards/integration/media-tools-section.tsx b/src/renderer/routes/settings/cards/integration/media-tools-section.tsx
+index 5ff14bf..31ad1e4 100644
+--- a/src/renderer/routes/settings/cards/integration/media-tools-section.tsx
++++ b/src/renderer/routes/settings/cards/integration/media-tools-section.tsx
+@@ -260,7 +260,7 @@ export function MediaToolsSection() {
+             {canInstall ? (
+               <Button
+                 type="button"
+-                size="icon-xs"
++                size="icon-sm"
+                 variant="ghost"
+                 disabled={installing}
+                 aria-label={t('settings.integration.media.download.action', {
+@@ -274,7 +274,7 @@ export function MediaToolsSection() {
+                 onClick={() => setInstallPrompt(!installPrompt)}
+               >
+                 <InstallIcon
+-                  className="size-3.5 text-muted-foreground"
++                  className="size-4 text-muted-foreground"
+                   aria-hidden
+                 />
+               </Button>
+@@ -298,11 +298,11 @@ export function MediaToolsSection() {
+                   />
+                 }
+                 nativeButton={false}
+-                size="icon-xs"
++                size="icon-sm"
+                 variant="ghost"
+               >
+                 <InstallIcon
+-                  className="size-3.5 text-muted-foreground"
++                  className="size-4 text-muted-foreground"
+                   aria-hidden
+                 />
+               </Button>
+@@ -433,7 +433,7 @@ export function MediaToolsSection() {
+               </p>
+             )}
+             <div className="overflow-hidden rounded-md border border-border bg-background/70 text-xs mb-1">
+-              <div className="grid grid-cols-[9rem_minmax(0,1fr)_5rem] gap-3 border-b border-border px-3 py-2 font-medium text-muted-foreground">
++              <div className="grid grid-cols-[9rem_minmax(0,1fr)_5rem] gap-3 border-b border-border px-3 py-2 font-medium text-muted-foreground max-md:hidden">
+                 <span>{t('settings.integration.media.detection.source')}</span>
+                 <span>
+                   {t('settings.integration.media.detection.location')}
+@@ -446,7 +446,7 @@ export function MediaToolsSection() {
+                 <div
+                   key={c.kind}
+                   data-testid={`candidate-row-${c.kind}`}
+-                  className="grid min-h-11 grid-cols-[9rem_minmax(0,1fr)_5rem] items-center gap-3 border-b border-border px-3 py-2 last:border-b-0"
++                  className="grid min-h-11 grid-cols-[9rem_minmax(0,1fr)_5rem] items-center gap-3 border-b border-border px-3 py-2 last:border-b-0 max-md:grid-cols-[1fr_auto] max-md:gap-y-1 max-md:[&>:nth-child(2)]:order-last max-md:[&>:nth-child(2)]:col-span-full"
+                 >
+                   <span className="min-w-0 break-all font-medium text-foreground">
+                     {t(`settings.integration.media.candidateKind.${c.kind}`)}
+diff --git a/src/renderer/routes/settings/cards/integration/trusted-extensions-section.tsx b/src/renderer/routes/settings/cards/integration/trusted-extensions-section.tsx
+index c18a2d6..7a9d321 100644
+--- a/src/renderer/routes/settings/cards/integration/trusted-extensions-section.tsx
++++ b/src/renderer/routes/settings/cards/integration/trusted-extensions-section.tsx
+@@ -173,7 +173,7 @@ export function TrustedExtensionsSection({ disabled }: { disabled: boolean }) {
+           </p>
+ 
+           <div className="overflow-hidden rounded border border-border text-xs">
+-            <div className="grid grid-cols-[minmax(0,1fr)_8rem_6rem_2rem] gap-2 border-b border-border bg-muted/30 px-3 py-1.5 text-[11px] uppercase tracking-wide text-muted-foreground">
++            <div className="grid grid-cols-[minmax(0,1fr)_8rem_6rem_2rem] gap-2 border-b border-border bg-muted/30 px-3 py-1.5 text-[11px] uppercase tracking-wide text-muted-foreground max-md:hidden">
+               <span>{t('settings.integration.browser.headerId')}</span>
+               <span>{t('settings.integration.browser.headerBrowser')}</span>
+               <span>{t('settings.integration.browser.headerSource')}</span>
+@@ -187,9 +187,9 @@ export function TrustedExtensionsSection({ disabled }: { disabled: boolean }) {
+               sorted.map((it) => (
+                 <div
+                   key={`${it.browser}:${it.id}`}
+-                  className="grid grid-cols-[minmax(0,1fr)_8rem_6rem_2rem] items-center gap-2 border-b border-border px-3 py-2 last:border-b-0"
++                  className="grid grid-cols-[minmax(0,1fr)_8rem_6rem_2rem] items-center gap-2 border-b border-border px-3 py-2 last:border-b-0 max-md:grid-cols-[1fr_auto_1.5rem]"
+                 >
+-                  <div className="min-w-0">
++                  <div className="min-w-0 max-md:col-span-full">
+                     <ExtensionId id={it.id} browser={it.browser} />
+                     {it.label && (
+                       <div className="truncate text-muted-foreground">
+@@ -228,12 +228,13 @@ export function TrustedExtensionsSection({ disabled }: { disabled: boolean }) {
+           </div>
+ 
+           <div className="space-y-1">
+-            <div className="grid grid-cols-[minmax(0,1fr)_8.5rem_8rem_4rem] items-start gap-2">
++            <div className="grid grid-cols-[minmax(0,1fr)_8.5rem_8rem_4rem] items-start gap-2 max-md:grid-cols-2">
+               <Input
++                dir="ltr"
+                 value={newId}
+                 onChange={(e) => setNewId(e.target.value)}
+                 placeholder={idPlaceholder}
+-                className="h-8 font-mono text-xs"
++                className="h-8 font-mono text-xs max-md:col-span-full"
+                 aria-label={t(
+                   'settings.integration.browser.addTrusted.idPlaceholder'
+                 )}
+diff --git a/src/renderer/routes/settings/cards/integration/ytdlp-tool-header.tsx b/src/renderer/routes/settings/cards/integration/ytdlp-tool-header.tsx
+index fc2231b..9421674 100644
+--- a/src/renderer/routes/settings/cards/integration/ytdlp-tool-header.tsx
++++ b/src/renderer/routes/settings/cards/integration/ytdlp-tool-header.tsx
+@@ -171,18 +171,18 @@ export function YtdlpToolHeader({
+                 />
+               }
+               nativeButton={false}
+-              size="icon-xs"
++              size="icon-sm"
+               variant="ghost"
+             >
+               <InstallIcon
+                 aria-hidden
+-                className="size-3.5 text-muted-foreground"
++                className="size-4 text-muted-foreground"
+               />
+             </Button>
+           ) : (
+             <Button
+               type="button"
+-              size="icon-xs"
++              size="icon-sm"
+               variant="ghost"
+               aria-label={installLabel}
+               title={installLabel}
+@@ -193,7 +193,7 @@ export function YtdlpToolHeader({
+             >
+               <InstallIcon
+                 aria-hidden
+-                className="size-3.5 text-muted-foreground"
++                className="size-4 text-muted-foreground"
+               />
+             </Button>
+           )}
 diff --git a/src/renderer/routes/settings/cards/integration/ytdlp-tools-section.tsx b/src/renderer/routes/settings/cards/integration/ytdlp-tools-section.tsx
 index b5e3b07..5bc39de 100644
 --- a/src/renderer/routes/settings/cards/integration/ytdlp-tools-section.tsx
@@ -596,6 +3437,217 @@ index 41284af..0aac688 100644
          <>
            <h3 className="text-sm font-semibold text-foreground">
              {t('settings.network.nat.title')}
+diff --git a/src/renderer/routes/settings/cards/performance-section.tsx b/src/renderer/routes/settings/cards/performance-section.tsx
+index a40fa29..d362a8b 100644
+--- a/src/renderer/routes/settings/cards/performance-section.tsx
++++ b/src/renderer/routes/settings/cards/performance-section.tsx
+@@ -185,10 +185,10 @@ export function PerformanceSection({
+               </div>
+               {performanceMetrics && (
+                 <div className="mt-2">
+-                  <div className="grid grid-cols-4 overflow-hidden rounded-md border border-border bg-background/70">
++                  <div className="grid grid-cols-4 overflow-hidden rounded-md border border-border bg-background/70 max-sm:grid-cols-2">
+                     {performanceMetrics.map(({ icon: Icon, label, value }) => (
+                       <div
+-                        className="flex min-w-0 items-center gap-2 px-2.5 py-2 [&:not(:first-child)]:border-s [&:not(:first-child)]:border-border"
++                        className="flex min-w-0 items-center gap-2 px-2.5 py-2 [&:not(:first-child)]:border-s [&:not(:first-child)]:border-border max-sm:[&:nth-child(3)]:border-s-0 max-sm:[&:nth-child(n+3)]:border-t"
+                         key={label}
+                       >
+                         <Icon
+diff --git a/src/renderer/routes/settings/cards/proxy-section.tsx b/src/renderer/routes/settings/cards/proxy-section.tsx
+index c67e8cb..63e1280 100644
+--- a/src/renderer/routes/settings/cards/proxy-section.tsx
++++ b/src/renderer/routes/settings/cards/proxy-section.tsx
+@@ -199,12 +199,12 @@ export function ProxySection({ form }: { form: UseFormReturn<NetworkFields> }) {
+             <p className="text-sm font-medium">
+               {t('settings.network.proxy.server')}
+             </p>
+-            <div className="flex items-start gap-2">
++            <div dir="ltr" className="flex items-start gap-2 max-md:flex-wrap">
+               <FormField
+                 control={form.control}
+                 name="proxy.host"
+                 render={({ field }) => (
+-                  <FormItem className="flex-1 space-y-0">
++                  <FormItem className="flex-1 space-y-0 max-md:basis-full">
+                     <InputGroup className="h-8">
+                       <InputGroupAddon align="inline-start">
+                         <FormField
+@@ -469,6 +469,7 @@ export function ProxySection({ form }: { form: UseFormReturn<NetworkFields> }) {
+                     ref={field.ref}
+                     name={field.name}
+                     onBlur={field.onBlur}
++                    dir="ltr"
+                     className="min-h-20 text-xs"
+                     placeholder={t('settings.network.proxy.bypassPlaceholder')}
+                     value={(field.value ?? []).join('\n')}
+diff --git a/src/renderer/routes/trackers/components/blacklist-tracker-panel.tsx b/src/renderer/routes/trackers/components/blacklist-tracker-panel.tsx
+index 2bbe7a5..5337ab8 100644
+--- a/src/renderer/routes/trackers/components/blacklist-tracker-panel.tsx
++++ b/src/renderer/routes/trackers/components/blacklist-tracker-panel.tsx
+@@ -104,7 +104,7 @@ export function BlacklistTrackerPanel({
+             className="overscroll-contain"
+           >
+             <ScrollAreaContent style={{ minWidth: '100%' }}>
+-              <div className="sticky top-0 z-10 grid grid-cols-[1fr_140px] items-center gap-4 border-b border-border bg-background px-3 py-2 text-[11px] uppercase text-muted-foreground">
++              <div className="sticky top-0 z-10 grid grid-cols-[1fr_140px] items-center gap-4 border-b border-border bg-background px-3 py-2 text-[11px] uppercase text-muted-foreground max-md:hidden">
+                 <div>{t('trackers.blacklist.column.url')}</div>
+                 <div>{t('trackers.blacklist.column.source')}</div>
+               </div>
+@@ -116,13 +116,18 @@ export function BlacklistTrackerPanel({
+                 visibleRows.map((row) => (
+                   <div
+                     key={row.url}
+-                    className="grid grid-cols-[1fr_140px] items-center gap-4 border-b border-border px-3 py-2 text-sm last:border-b-0"
++                    className="grid grid-cols-[1fr_140px] items-center gap-4 border-b border-border px-3 py-2 text-sm last:border-b-0 max-md:grid-cols-1 max-md:gap-1"
+                   >
+-                    <span className="truncate text-xs" title={row.url}>
++                    <span
++                      dir="ltr"
++                      className="truncate text-xs max-md:whitespace-normal max-md:break-all rtl:text-end"
++                      title={row.url}
++                    >
+                       {row.url}
+                     </span>
+                     <span
+-                      className="truncate text-xs text-muted-foreground"
++                      dir="ltr"
++                      className="truncate text-xs text-muted-foreground rtl:text-end"
+                       title={row.sourceLabels}
+                     >
+                       {row.sourceLabels || '—'}
+diff --git a/src/renderer/routes/trackers/components/effective-tracker-panel.tsx b/src/renderer/routes/trackers/components/effective-tracker-panel.tsx
+index 822717c..d82befa 100644
+--- a/src/renderer/routes/trackers/components/effective-tracker-panel.tsx
++++ b/src/renderer/routes/trackers/components/effective-tracker-panel.tsx
+@@ -133,7 +133,7 @@ export function EffectiveTrackerPanel({
+             className="overscroll-contain"
+           >
+             <ScrollAreaContent style={{ minWidth: '100%' }}>
+-              <div className="sticky top-0 z-10 grid grid-cols-[1fr_80px_140px_140px] items-center gap-4 border-b border-border bg-background px-3 py-2 text-[11px] uppercase text-muted-foreground">
++              <div className="sticky top-0 z-10 grid grid-cols-[1fr_80px_140px_140px] items-center gap-4 border-b border-border bg-background px-3 py-2 text-[11px] uppercase text-muted-foreground max-md:hidden">
+                 <div>{t('trackers.effective.column.url')}</div>
+                 <div className="text-end">
+                   {t('trackers.effective.column.health')}
+@@ -151,22 +151,27 @@ export function EffectiveTrackerPanel({
+                 visibleRows.map((row) => (
+                   <div
+                     key={row.url}
+-                    className="grid grid-cols-[1fr_80px_140px_140px] items-center gap-4 border-b border-border px-3 py-2 text-sm last:border-b-0"
++                    className="grid grid-cols-[1fr_80px_140px_140px] items-center gap-4 border-b border-border px-3 py-2 text-sm last:border-b-0 max-md:grid-cols-[auto_1fr] max-md:gap-x-3 max-md:gap-y-1"
+                   >
+-                    <span className="truncate text-xs" title={row.url}>
++                    <span
++                      dir="ltr"
++                      className="truncate text-xs max-md:col-span-full max-md:whitespace-normal max-md:break-all rtl:text-end"
++                      title={row.url}
++                    >
+                       {row.url}
+                     </span>
+-                    <span className="flex items-center justify-end gap-1.5">
++                    <span className="flex items-center justify-end gap-1.5 max-md:justify-start">
+                       <span className="text-xs text-end">
+                         {row.responseTimeMs ? `${row.responseTimeMs} ms` : '—'}
+                       </span>
+                       <HealthDot status={row.health} />
+                     </span>
+-                    <span className="text-xs text-end text-muted-foreground">
++                    <span className="text-xs text-end text-muted-foreground max-md:text-start">
+                       {row.lastProbedAt ?? '—'}
+                     </span>
+                     <span
+-                      className="truncate text-xs text-muted-foreground"
++                      dir="ltr"
++                      className="truncate text-xs text-muted-foreground max-md:col-span-full rtl:text-end"
+                       title={row.sourceLabels}
+                     >
+                       {row.sourceLabels || '—'}
+diff --git a/src/renderer/routes/trackers/components/tracker-sync-details.tsx b/src/renderer/routes/trackers/components/tracker-sync-details.tsx
+index 13986fe..7dbf709 100644
+--- a/src/renderer/routes/trackers/components/tracker-sync-details.tsx
++++ b/src/renderer/routes/trackers/components/tracker-sync-details.tsx
+@@ -152,7 +152,7 @@ export function TrackerSyncDetails({
+             defaultValue="sources"
+             className="flex min-h-0 flex-1 flex-col px-6"
+           >
+-            <TabsList className="shrink-0 bg-tab-background">
++            <TabsList className="shrink-0 bg-tab-background max-md:w-full max-md:justify-start max-md:overflow-x-auto">
+               <TabsTrigger value="sources">
+                 {t('trackers.sync.details.sources')}
+               </TabsTrigger>
+@@ -198,8 +198,11 @@ export function TrackerSyncDetails({
+                           key={source.id}
+                           className="space-y-1.5 px-3 py-3 text-xs"
+                         >
+-                          <div className="flex items-start justify-between gap-4">
+-                            <span className="min-w-0 truncate font-medium">
++                          <div className="flex items-start justify-between gap-x-4 gap-y-1 max-md:flex-wrap">
++                            <span
++                              dir="auto"
++                              className="min-w-0 truncate font-medium"
++                            >
+                               {source.label}
+                             </span>
+                             <span className="shrink-0 text-muted-foreground">
+@@ -257,8 +260,10 @@ export function TrackerSyncDetails({
+                           key={row.url}
+                           className="space-y-1 px-3 py-2 text-xs"
+                         >
+-                          <div className="flex items-start justify-between gap-3">
+-                            <span className="min-w-0 break-all">{row.url}</span>
++                          <div className="flex items-start justify-between gap-x-3 gap-y-1 max-md:flex-wrap">
++                            <span dir="ltr" className="min-w-0 break-all">
++                              {row.url}
++                            </span>
+                             <span className="shrink-0 text-muted-foreground">
+                               {t(`trackers.sync.details.reason.${row.reason}`)}
+                             </span>
+diff --git a/src/renderer/styles/globals.css b/src/renderer/styles/globals.css
+index 3e7c1b1..7bba8dd 100644
+--- a/src/renderer/styles/globals.css
++++ b/src/renderer/styles/globals.css
+@@ -372,6 +372,27 @@
+   .platform-darwin.window-onboarding body {
+     background: transparent;
+   }
++
++  /* A finger needs more room than a mouse pointer: small controls also react to
++     a tap just outside of their edges. In the base layer, so that classes such
++     as "absolute" still win. */
++  @media (pointer: coarse) {
++    [data-size^="icon"],
++    [data-slot="dialog-close"],
++    [role="switch"],
++    [role="checkbox"] {
++      position: relative;
++      &::after {
++        content: "";
++        position: absolute;
++        inset: -6px;
++      }
++    }
++    [role="switch"]::after,
++    [role="checkbox"]::after {
++      inset: -11px;
++    }
++  }
+ }
+ 
+ [data-slot="onboarding-surface"] {
+@@ -745,6 +766,13 @@ html[data-reduced-motion="true"] *::after {
+     padding-inline: 16px;
+   }
+ }
++/* The buttons beside the logo are larger on touch screens. */
++@media (pointer: coarse) {
++  .web-window-chrome {
++    --window-chrome-safe-area-leading: 184px;
++  }
++}
++
+ @media (pointer: coarse) and (width < 640px) {
+   .web-window-chrome [data-slot="panel-shell-header"],
+   .electron-window-chrome [data-slot="panel-shell-header"] {
 diff --git a/src/server/bridge/remote-extension-host-policy.ts b/src/server/bridge/remote-extension-host-policy.ts
 index 949d2d9..64d2686 100644
 --- a/src/server/bridge/remote-extension-host-policy.ts
@@ -632,10 +3684,10 @@ index 949d2d9..64d2686 100644
      : rejected('authority-mismatch')
  }
 diff --git a/src/server/index.ts b/src/server/index.ts
-index 82e6f52..86c5d4d 100644
+index 82e6f52..f0cb440 100644
 --- a/src/server/index.ts
 +++ b/src/server/index.ts
-@@ -126,6 +126,16 @@ import type { AppSettings } from '@shared/types/settings'
+@@ -126,6 +126,17 @@ import type { AppSettings } from '@shared/types/settings'
  import { type DownloadTask, TaskKind } from '@shared/types/task'
  import pino from 'pino'
  import packageJson from '../../package.json' with { type: 'json' }
@@ -646,13 +3698,14 @@ index 82e6f52..86c5d4d 100644
 +  createAndroidCompletion,
 +  createAndroidNat,
 +  createAndroidStats,
++  createAndroidWaiting,
 +  createAndroidYtdlp,
 +  forwardAndroidNotifications,
 +} from './android-features'
  import { ServerUpdateService } from './app-update-service'
  import {
    bootstrapBridgeForServer,
-@@ -617,6 +627,7 @@ async function main() {
+@@ -617,6 +628,7 @@ async function main() {
      security: pluginSecurity,
      pluginsDir,
      builtinDir,
@@ -660,27 +3713,29 @@ index 82e6f52..86c5d4d 100644
      stateStore: pluginStateStore,
      hostVersion: appVersion,
      hostLanguage,
-@@ -1086,6 +1097,10 @@ async function main() {
+@@ -1086,6 +1098,12 @@ async function main() {
      recordSamples: (tasks) => taskInspectorActivityRuntime.recordSamples(tasks),
    })
  
-+  const publishStats = createAndroidStats(eventBus, {
++  const androidStats = createAndroidStats(eventBus, {
 +    getTasks: () => taskManager.getAll(),
 +    getOperations: () => pluginRuntime.operations.activeCount(),
++    getStats: () => statsAggregator.getStats(),
++    getWaiting: () => androidWaiting.getState(),
 +  })
    const pollingScheduler = new PollingScheduler(
      rpcClient,
      eventBus,
-@@ -1095,7 +1110,7 @@ async function main() {
+@@ -1095,7 +1113,7 @@ async function main() {
        // A stopped scheduler may still finish an RPC that was already in
        // flight. Ignore that late sample once shutdown owns the final flush.
        if (acceptingTransferStats) transferStats.record(stats)
 -      eventBus.emit(Events.StatsUpdated, stats)
-+      publishStats(stats)
++      androidStats.publish(stats)
      },
      handlePolledTasks
    )
-@@ -1286,7 +1301,43 @@ async function main() {
+@@ -1286,7 +1304,52 @@ async function main() {
      segmentAria2: mediaRuntime.segmentAria2,
      tmpRoot: mediaRuntime.tmpRoot,
    })
@@ -707,7 +3762,16 @@ index 82e6f52..86c5d4d 100644
 +    userDataDir: platform.userDataDir,
 +  })
 +  runShellAsyncWork('builtin updater orphan cleanup', androidBuiltins.start)
-+  forwardAndroidNotifications(eventBus, settingsManager)
++  const androidWaiting = createAndroidWaiting({
++    eventBus,
++    getTasks: () => taskManager.getAll(),
++    run: async (command, payload) => commandHandlers[command]?.(payload),
++    userDataDir: platform.userDataDir,
++    onCheck: () => androidStats.refresh(),
++    onError: (err) => log.warn({ err }, 'waiting for the network failed'),
++  })
++  occurrenceDispatcher.register('android-waiting', androidWaiting.consume)
++  forwardAndroidNotifications(eventBus, settingsManager, androidWaiting)
 +  const androidCompletion = createAndroidCompletion({
 +    eventBus,
 +    getTasks: () => taskManager.getAll(),
@@ -724,18 +3788,19 @@ index 82e6f52..86c5d4d 100644
      getMediaSettings: () => ({
        ...settingsManager.getMedia(),
        ytdlpBinaryPath: '',
-@@ -1474,7 +1525,10 @@ async function main() {
+@@ -1474,7 +1537,11 @@ async function main() {
      log: getLogger('magnet-selection-timeout'),
    })
    shutdownActions.drainMagnet = async () => {
 +    androidYtdlp.stop()
 +    androidCompletion.stop()
++    androidWaiting.stop()
      await Promise.all([
 +      androidNat.stop(),
        selections.stopAndDrain(),
        pageTransfers.coordinator.stopAndDrain(),
        selectionTimeout.stopAndDrain(),
-@@ -1569,8 +1623,22 @@ async function main() {
+@@ -1569,8 +1636,24 @@ async function main() {
          : undefined,
      remoteExtensionConfig,
      torrentBodyLimitBytes,
@@ -747,10 +3812,12 @@ index 82e6f52..86c5d4d 100644
 +      ...androidYtdlp.commandHandlers,
 +      ...androidBuiltins.commandHandlers,
 +      ...androidCompletion.commandHandlers,
++      ...androidWaiting.commandHandlers,
 +      ...nasSettings?.commandHandlers,
 +    },
 +    queryHandlers: {
 +      ...queryHandlers,
++      ...androidStats.queryHandlers,
 +      ...androidNat.queryHandlers,
 +      ...androidYtdlp.queryHandlers,
 +      ...androidCompletion.queryHandlers,
@@ -760,7 +3827,7 @@ index 82e6f52..86c5d4d 100644
      bridgeCommandHandlers: bridgeManager.bridgeCommandHandlers,
      bridgeQueryHandlers: bridgeManager.bridgeQueryHandlers,
      eventBus,
-@@ -1599,7 +1667,11 @@ async function main() {
+@@ -1599,7 +1682,11 @@ async function main() {
    shutdownActions.closeIngress = async () => {
      await nasClientGateway?.close()
      pluginUploadStore.dispose()
@@ -772,7 +3839,7 @@ index 82e6f52..86c5d4d 100644
    }
    if (!shellAsyncWork.isAccepting()) {
      pluginUploadStore.dispose()
-@@ -1744,6 +1816,7 @@ async function main() {
+@@ -1744,6 +1831,7 @@ async function main() {
      if (settingsManager.getApp().checkForUpdatesOnLaunch) {
        runShellAsyncWork('automatic update check', () => updateService.check())
      }
@@ -780,11 +3847,12 @@ index 82e6f52..86c5d4d 100644
      runShellAsyncWork('tracker manager init', async () => {
        try {
          await trackerManager.init()
-@@ -2342,6 +2415,7 @@ async function main() {
+@@ -2342,6 +2430,8 @@ async function main() {
        startupExitCode = 1
      }
    )
 +  androidCompletion.start()
++  androidWaiting.start()
  }
  
  main().catch(async (err) => {
@@ -801,31 +3869,106 @@ index b6e733a..0fd264b 100644
        pluginInstallService.stage(payload, pluginHost),
    })
 diff --git a/src/shared/protocol/events.ts b/src/shared/protocol/events.ts
-index 21553b4..b9cc7dd 100644
+index 21553b4..41b55c2 100644
 --- a/src/shared/protocol/events.ts
 +++ b/src/shared/protocol/events.ts
-@@ -122,6 +122,8 @@ export const Events = {
+@@ -122,6 +122,10 @@ export const Events = {
    // Notifications
    // Payload: AppNotification.
    NotificationAdded: 'event:notificationAdded',
 +  // Payload: AppNotification & { show: boolean }, for the Android app only.
 +  AndroidNotification: 'event:androidNotification',
++  // No payload. A download lost its connection, although the phone is online.
++  AndroidConnectionLost: 'event:androidConnectionLost',
    // No payload; consumers refetch the unread badge count and panel list.
    NotificationsChanged: 'event:notificationsChanged',
    // Payload: EngineFailurePayload (Task 13). NOT included in
 diff --git a/src/shared/protocol/forwardable-events.ts b/src/shared/protocol/forwardable-events.ts
-index d8123cd..2853521 100644
+index d8123cd..a8ea2d3 100644
 --- a/src/shared/protocol/forwardable-events.ts
 +++ b/src/shared/protocol/forwardable-events.ts
-@@ -61,6 +61,8 @@ export const ForwardableEvents = [
+@@ -61,6 +61,9 @@ export const ForwardableEvents = [
    Events.PluginActivationCapExceeded,
    Events.SpeedLimitChanged,
    Events.NotificationAdded,
 +  Events.AndroidNotification,
++  Events.AndroidConnectionLost,
 +  Events.CompletionShutdownChanged,
    Events.NotificationsChanged,
    // Bridge pairing and session events keep the web renderer's approval UI and
    // profile connection status synchronized, same as Electron IPC.
+diff --git a/src/shared/types/stats.ts b/src/shared/types/stats.ts
+index 929f51b..9bf3e7f 100644
+--- a/src/shared/types/stats.ts
++++ b/src/shared/types/stats.ts
+@@ -6,6 +6,16 @@ export interface GlobalStats {
+   stoppedTasks: number
+ }
+ 
++/** What Motrix on Android adds to them. */
++export interface AndroidStats {
++  /** Everything that the phone has to stay awake for. */
++  busyTasks: number
++  queuedTasks: number
++  /** Downloads that go on by themselves as soon as the phone is online. */
++  offlineTasks: string[]
++  waitsFor: 'internet' | 'wifi'
++}
++
+ export interface SpeedPoint {
+   /** Unix milliseconds. */
+   t: number
+diff --git a/tests/scripts/vite-app-locales.test.ts b/tests/scripts/vite-app-locales.test.ts
+index baec28a..6de3d24 100644
+--- a/tests/scripts/vite-app-locales.test.ts
++++ b/tests/scripts/vite-app-locales.test.ts
+@@ -62,7 +62,7 @@ describe('desktop main locale projection', () => {
+   })
+ 
+   it.each(['renderer', 'renderer.web'] as const)(
+-    'keeps the full creator UI and ships only applicable media settings to %s',
++    'keeps the full creator UI and ships the applicable media settings to %s',
+     (host) => {
+       const renderer = appLocaleProjection(root, host)
+         .transform as typeof transform
+@@ -71,13 +71,9 @@ describe('desktop main locale projection', () => {
+       const projected = JSON.parse(renderer(source, file)!.code)
+       const original = JSON.parse(source)
+       delete original.operatorAdmin
+-      delete original.settings.integration.media[
+-        host === 'renderer' ? 'restartHint' : 'desktopSavedHint'
+-      ]
+-      delete original.mediaPicker[
+-        host === 'renderer' ? 'installServerTool' : 'installTool'
+-      ]
+       if (host === 'renderer') {
++        delete original.settings.integration.media.restartHint
++        delete original.mediaPicker.installServerTool
+         delete original.settings.integration.fnos
+         delete original.settings.integration.media.pipelineUnavailable
+         delete original.errors.task.create.mediaExtractionDisabled
+@@ -89,18 +85,9 @@ describe('desktop main locale projection', () => {
+       expect(original.task.add.parseAsVideoDesc).toBeTruthy()
+       if (host === 'renderer.web') {
+         expect(projected.settings.integration.fnos.setup).toBeTruthy()
+-        const controls = original.settings.integration.media.ytdlp
+-        for (const key of [
+-          'description',
+-          'refresh',
+-          'pendingPath',
+-          'binaryPath',
+-          'binaryPathDesc',
+-          'binaryPathPlaceholder',
+-          'manual',
+-          'pythonUnavailable',
+-        ])
+-          delete controls[key]
++        expect(
++          projected.settings.integration.media.ytdlp.binaryPath
++        ).toBeTruthy()
+       }
+       expect(projected).toEqual(original)
+       expect(projected.createTorrent.seedAfter).toBeTruthy()
 diff --git a/vite.server.config.ts b/vite.server.config.ts
 index 42aa400..bbfb2b5 100644
 --- a/vite.server.config.ts

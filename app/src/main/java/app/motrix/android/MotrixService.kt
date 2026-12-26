@@ -8,6 +8,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.media.MediaScannerConnection
 import android.net.wifi.WifiManager
 import android.os.Handler
@@ -61,6 +62,7 @@ class MotrixService : Service() {
     private var statusPending = false
     /** What the notification of this service shows. */
     private var shown: List<Any?> = emptyList()
+    private val onSetting = SharedPreferences.OnSharedPreferenceChangeListener { _, key -> if (key == Prefs.WIFI_ONLY) network.refresh() }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -70,7 +72,8 @@ class MotrixService : Service() {
         prefs = Prefs(this)
         texts = Texts(this)
         runtime = Runtime(this)
-        network = NetworkMonitor(this, runtime.networkFile)
+        network = NetworkMonitor(this, runtime.networkFile, prefs) { main.post(::updateLocks) }
+        prefs.store.registerOnSharedPreferenceChangeListener(onSetting)
         wakeLock = system<PowerManager>()
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "motrix:downloads").apply { setReferenceCounted(false) }
         val wifi = applicationContext.system<WifiManager>()
@@ -111,6 +114,7 @@ class MotrixService : Service() {
     }
 
     override fun onDestroy() {
+        prefs.store.unregisterOnSharedPreferenceChangeListener(onSetting)
         quit()
         super.onDestroy()
     }
@@ -146,6 +150,8 @@ class MotrixService : Service() {
 
     private fun finish() {
         main.post {
+            stats = null
+            closing = null
             releaseLocks()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -264,6 +270,7 @@ class MotrixService : Service() {
         when (channel) {
             "event:statsUpdated" -> args.optJSONObject(0)?.let(::onStats)
             "event:completionShutdownChanged" -> args.optJSONObject(0)?.let(::onClosing)
+            "event:androidConnectionLost" -> network.check()
             "event:androidNotification" -> args.optJSONObject(0)?.let { notice ->
                 work.execute { runCatching { onNotification(api, notice) }.onFailure { Log.w(TAG, "notification", it) } }
             }
@@ -300,13 +307,20 @@ class MotrixService : Service() {
     /** Also counts work after the last byte, such as joining a video with its sound. */
     private fun busyTasks() = stats?.optInt("busyTasks", activeTasks()) ?: 0
 
+    /** Downloads that go on by themselves as soon as the phone is online. */
+    private fun offlineTasks() = stats?.optJSONArray("offlineTasks")?.length() ?: 0
+
     private fun closingSoon() = closing?.optString("phase") in setOf("countdown", "preparing")
 
-    private fun updateLocks() = if (busyTasks() > 0 || closingSoon()) holdLocks() else releaseLocks()
+    /** The phone may sleep while downloads wait. Android wakes it for the next network, and then they need it. */
+    private fun updateLocks() {
+        val goesOn = offlineTasks() > 0 && network.isReady
+        if (busyTasks() > 0 || goesOn || closingSoon()) holdLocks() else releaseLocks()
+    }
 
     /** Motrix does not stay in the background for nothing. Runs at least every ten seconds. */
     private fun closeWhenIdle() {
-        val idle = busyTasks() == 0 && !MainActivity.visible && prefs.closeWhenIdle && !prefs.lanAccess
+        val idle = busyTasks() == 0 && offlineTasks() == 0 && !MainActivity.visible && prefs.closeWhenIdle && !prefs.lanAccess
         val now = SystemClock.elapsedRealtime()
         if (!idle) idleSince = now
         else if (now - idleSince > IDLE_TIME) quit()
@@ -317,7 +331,6 @@ class MotrixService : Service() {
         lastStatus = SystemClock.elapsedRealtime()
         val next = statusNotification()
         if (state is State.Ready && looksNew(next)) system<NotificationManager>().notify(STATUS_ID, next)
-        MotrixTile.refresh(this)
     }
 
     /** Showing the same notification again would only cost power. */
@@ -352,10 +365,12 @@ class MotrixService : Service() {
 
         val title = texts.get(notice.optString("titleKey"), notice.optJSONObject("titleParams")) ?: return
         val body = if (notice.isNull("bodyKey")) null else texts.get(notice.optString("bodyKey"), notice.optJSONObject("bodyParams"))
-        val builder = Notification.Builder(this, if (done) Channels.DONE else Channels.ERROR)
+        val channel = if (done) Channels.DONE else Channels.ERROR
+        val builder = Notification.Builder(this, channel)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(getColor(R.color.accent))
             .setContentTitle(title)
+            .setGroup(NOTICES)
             .setAutoCancel(true)
             .setContentIntent(open(if (taskId == null) "/notifications" else "/downloads/all?task=$taskId"))
         if (body != null) builder.setContentText(body).setStyle(Notification.BigTextStyle().bigText(body))
@@ -365,7 +380,19 @@ class MotrixService : Service() {
                 builder.addAction(Notification.Action.Builder(null, getString(R.string.open_file), open).build())
             }
         }
-        system<NotificationManager>().notify(notice.optString("id"), NOTICE_ID, builder.build())
+        // Without a group of their own, Android would also put the notification with the speed and its buttons among them.
+        val group = Notification.Builder(this, channel)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setColor(getColor(R.color.accent))
+            .setGroup(NOTICES)
+            .setGroupSummary(true)
+            .setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)
+            .setAutoCancel(true)
+            .setContentIntent(open("/notifications"))
+        system<NotificationManager>().run {
+            notify(notice.optString("id"), NOTICE_ID, builder.build())
+            notify(NOTICES, NOTICE_ID, group.build())
+        }
     }
 
     /** A browser extension or another program asks to connect. The page shows this itself while it is open. */
@@ -431,6 +458,7 @@ class MotrixService : Service() {
         val current = stats
         val active = activeTasks()
         val waiting = current?.optInt("queuedTasks") ?: 0
+        val offline = offlineTasks()
         val builder = Notification.Builder(this, Channels.STATUS)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(getColor(R.color.accent))
@@ -454,6 +482,11 @@ class MotrixService : Service() {
         }
         if (current == null || state !is State.Ready) {
             builder.setContentTitle(getString(if (state is State.Ready) R.string.status_idle else R.string.status_starting))
+        } else if (active == 0 && offline > 0) {
+            val wifi = current.optString("waitsFor") == "wifi"
+            builder.setContentTitle(getString(if (wifi) R.string.status_no_wifi else R.string.status_offline))
+                .setContentText(resources.getQuantityString(R.plurals.status_goes_on, offline, offline))
+                .addAction(action(ACTION_PAUSE_ALL, getString(R.string.pause_all)))
         } else {
             val down = Formatter.formatShortFileSize(this, current.optLong("totalDownloadSpeed"))
             val up = Formatter.formatShortFileSize(this, current.optLong("totalUploadSpeed"))
@@ -468,6 +501,7 @@ class MotrixService : Service() {
         private const val TAG = "Motrix"
         private const val STATUS_ID = 1
         private const val NOTICE_ID = 2
+        private const val NOTICES = "notices"
         private const val STATUS_INTERVAL = 2_000L
         private const val PAIRING_TIME = 10 * 60_000L
 

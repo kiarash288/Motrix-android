@@ -17,8 +17,8 @@ android {
         // (yt-dlp, FFmpeg) and loses plain file paths on shared storage. This app
         // is installed by hand and does not go to Google Play.
         targetSdk = 28
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
     }
 
     signingConfigs {

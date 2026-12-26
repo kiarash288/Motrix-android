@@ -103,6 +103,23 @@ await step('open file reaches the phone', async () => {
   await shot('details')
   return (await calls('openFile'))[0][1].split('/').pop()
 })
+await step('list for a phone, with details after a touch', async () => {
+  await send('navigate', { path: '/downloads/all' })
+  const details = page.locator('.downloads-inspector-popup')
+  for (let i = 0; i < 2 && (await details.count()); i++) { await back(); await details.waitFor({ state: 'detached' }) }
+  const row = page.locator('[data-task-id]').first()
+  const list = page.locator('[data-testid="virtual-list-container"]')
+  expect(await list.evaluate((e) => e.scrollWidth <= e.clientWidth), 'the list is wider than the phone')
+  await row.tap()
+  await details.waitFor()
+  await back()
+  await details.waitFor({ state: 'detached' })
+  expect((await page.locator('[data-task-id][aria-selected=true]').count()) === 0, 'the download stays selected')
+  // The back key also takes back a selection.
+  await row.getByRole('checkbox').tap()
+  await back()
+  expect((await page.locator('[data-task-id][aria-selected=true]').count()) === 0 && /downloads/.test(page.url()), page.url())
+})
 await step('back returns to the dashboard, then leaves', async () => {
   for (let i = 0; i < 4 && !/#\/$/.test(page.url()); i++) { await back(); await page.waitForTimeout(400) }
   expect(/#\/$/.test(page.url()), page.url())
@@ -153,6 +170,74 @@ await step('close after downloads, in the menu of the list', async () => {
   await more.click()
   await item.click()
   await page.locator('[data-slot="downloads-more"][data-active="false"]').waitFor()
+})
+await step('create a torrent file', async () => {
+  await page.locator('[data-slot="motrix-menu-trigger"]').tap()
+  await page.getByRole('menuitem', { name: 'فایل' }).tap()
+  await page.getByRole('menuitem', { name: /ساخت فایل تورنت/ }).tap()
+  await dialog.getByRole('button', { name: 'انتخاب فایل' }).tap()
+  await page.getByRole('option').filter({ hasText: 'sample.bin' }).first().tap()
+  await dialog.last().getByRole('button', { name: 'انتخاب فایل' }).tap()
+  await page.getByRole('option').first().waitFor({ state: 'hidden' })
+  await dialog.getByRole('button', { name: 'ساخت', exact: true }).tap()
+  await dialog.getByRole('button', { name: /ذخیره/ }).tap()
+  await page.waitForFunction(() => window.calls.some((c) => c[0] === 'saveFile'))
+  await shot('create-torrent')
+  const [, name, base64] = (await calls('saveFile')).at(-1)
+  expect(name === 'sample.bin.torrent' && /4:name10:sample\.bin/.test(Buffer.from(base64, 'base64').toString('latin1')), name)
+  await back()
+  await dialog.waitFor({ state: 'hidden' })
+})
+await step('arrange the dashboard, and back leaves it as it was', async () => {
+  await send('navigate', { path: '/' })
+  const order = () => page.evaluate(() => [...document.querySelectorAll('[data-dashboard-tile-id]')].map((e) => e.dataset.dashboardTileId).join(' '))
+  await page.getByRole('button', { name: 'پیکربندی' }).tap()
+  const before = await order()
+  await page.getByRole('button', { name: 'پایین بردن کاشی' }).first().tap()
+  await page.waitForFunction((b) => [...document.querySelectorAll('[data-dashboard-tile-id]')].map((e) => e.dataset.dashboardTileId).join(' ') !== b, before)
+  await shot('dashboard-edit')
+  expect(await back(), 'not handled')
+  await page.getByRole('button', { name: 'پیکربندی' }).waitFor()
+  expect((await order()) === before, `${before} became ${await order()}`)
+})
+await step('every page fits a narrow phone and has its texts', async () => {
+  const cards = ['general', 'appearance', 'downloads', 'bittorrent', 'integration', 'network', 'advanced', 'about']
+  const wrong = []
+  await page.setViewportSize({ width: 360, height: 2000 })
+  for (const path of ['/', '/downloads/all', '/trackers', '/plugins', '/notifications', '/plugins/diagnostics', '/settings', ...cards.map((card) => `/settings/${card}`)]) {
+    if (await dialog.count()) { await back(); await dialog.first().waitFor({ state: 'hidden' }) }
+    await send('navigate', { path })
+    if (cards.some((card) => path.endsWith(card))) await dialog.waitFor()
+    await page.waitForTimeout(600)
+    wrong.push(...(await page.evaluate((path) => {
+      const inside = (e) => { const r = e.getBoundingClientRect(); return r.left >= -1 && r.right <= innerWidth + 1 }
+      return [...document.querySelectorAll('body *')].flatMap((e) => {
+        const own = [...e.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.data.trim())
+        const found = [e.ariaLabel, e.title, e.placeholder, ...own].filter((s) => /^[a-z][a-zA-Z]+(\.[a-zA-Z_]+){2,}$/.test(s ?? '') && !/motrix/.test(s)).map((s) => `${path}: no text for ${s}`)
+        if (e.closest('[aria-hidden=true], .sr-only, [inert]') || !e.checkVisibility() || inside(e)) return found
+        // Something else cuts it off or lets it scroll.
+        for (let p = e.parentElement; p; p = p.parentElement) if (getComputedStyle(p).overflowX !== 'visible' && inside(p)) return found
+        return [...found, `${path}: ${e.tagName} "${(e.innerText ?? '').slice(0, 30)}" is outside the screen`]
+      })
+    }, path)))
+  }
+  await back()
+  await page.setViewportSize({ width: 392, height: 800 })
+  expect(!wrong.length, wrong.slice(0, 5).join(' | '))
+})
+await step('on its side, the title stands clear of the buttons', async () => {
+  await page.setViewportSize({ width: 760, height: 360 })
+  await send('navigate', { path: '/downloads/all' })
+  await page.waitForTimeout(600)
+  const room = await page.evaluate(() => {
+    const visible = (selector) => [...document.querySelectorAll(selector)].filter((e) => e.checkVisibility()).map((e) => e.getBoundingClientRect())
+    const [title] = visible('[data-slot="panel-shell-header"] > :first-child')
+    return Math.min(...visible('[data-slot="window-chrome-actions"] button').map(({ left }) => left)) - title.right
+  })
+  await shot('landscape')
+  await page.setViewportSize({ width: 392, height: 800 })
+  expect(room >= 8, `${room} px`)
+  return `${room} px`
 })
 await step('follows the dark theme of the phone', async () => {
   await send('theme', { dark: true })

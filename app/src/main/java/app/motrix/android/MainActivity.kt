@@ -30,6 +30,7 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
 import java.io.File
+import kotlin.math.roundToInt
 
 /** Shows the Motrix interface and passes files and links to it. */
 class MainActivity : Activity() {
@@ -221,7 +222,8 @@ class MainActivity : Activity() {
         settings.domStorageEnabled = true
         settings.allowFileAccess = false
         settings.allowContentAccess = false
-        settings.textZoom = 100
+        // Follows the font size of the phone, as far as the rows of the lists have room for it.
+        settings.textZoom = (resources.configuration.fontScale * 100).roundToInt().coerceIn(85, 115)
         setBackgroundColor(Color.TRANSPARENT)
         // Lets Android reclaim the page's memory while downloads continue in the background.
         setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
