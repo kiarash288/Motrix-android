@@ -64,6 +64,7 @@ class MotrixService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        Channels.create(this)
         prefs = Prefs(this)
         texts = Texts(this)
         runtime = Runtime(this)
@@ -335,7 +336,7 @@ class MotrixService : Service() {
 
         val title = texts.get(notice.optString("titleKey"), notice.optJSONObject("titleParams")) ?: return
         val body = if (notice.isNull("bodyKey")) null else texts.get(notice.optString("bodyKey"), notice.optJSONObject("bodyParams"))
-        val builder = Notification.Builder(this, if (done) MotrixApp.CHANNEL_DONE else MotrixApp.CHANNEL_ERROR)
+        val builder = Notification.Builder(this, if (done) Channels.DONE else Channels.ERROR)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(getColor(R.color.accent))
             .setContentTitle(title)
@@ -356,7 +357,7 @@ class MotrixService : Service() {
         if (MainActivity.visible) return
         main.post { idleSince = SystemClock.elapsedRealtime() }
         val answer = JSONObject().put("kind", request.getString("kind"))
-        val builder = Notification.Builder(this, MotrixApp.CHANNEL_PAIRING)
+        val builder = Notification.Builder(this, Channels.PAIRING)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(getColor(R.color.accent))
             .setAutoCancel(true)
@@ -414,7 +415,7 @@ class MotrixService : Service() {
         val current = stats
         val active = activeTasks()
         val waiting = current?.optInt("queuedTasks") ?: 0
-        val builder = Notification.Builder(this, MotrixApp.CHANNEL_STATUS)
+        val builder = Notification.Builder(this, Channels.STATUS)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(getColor(R.color.accent))
             .setOngoing(true)

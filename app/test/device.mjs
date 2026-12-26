@@ -122,10 +122,10 @@ const server = http.createServer(async (req, res) => {
   })
   if (req.method === 'HEAD') return res.end()
   if (!slow) return res.end(part)
-  // About 15 seconds.
+  // About 15 seconds, or two minutes.
   for (let i = 0; i < part.length && !res.destroyed; i += 1 << 17) {
     res.write(part.subarray(i, i + (1 << 17)))
-    await sleep(300)
+    await sleep(req.url.includes('slower') ? 2_500 : 300)
   }
   res.end()
 })
@@ -168,6 +168,22 @@ const programs = () => shell('ps -A -o ARGS').split('\n').filter((line) => /libn
 const field = (text) => [...document.querySelectorAll('textarea, input')].some((e) => e.value.includes(text))
 const formClosed = () => !document.querySelector('[data-slot="add-task-form-footer"]')
 const back = () => shell('input keyevent KEYCODE_BACK')
+/** Opens the notifications and finds a button in the one that stays while Motrix runs. */
+const notificationButton = async (label) => {
+  shell('cmd statusbar expand-notifications')
+  await sleep(1_500)
+  return until(`the button ${label}`, async () => {
+    const nodes = screen()
+    const found = nodes.find((node) => label.test(node.text))
+    if (found) return found
+    // The arrow belongs to the text that follows it. Below other notifications, the text may be out of sight.
+    const text = nodes.findIndex((node) => /^(No active downloads|دانلود فعالی نیست|↓ .*|دریافت .*)$/.test(node.text))
+    const arrow = nodes.slice(0, Math.max(text, 0)).findLast(button('expand_button'))
+    if (arrow) tap(arrow)
+    else shell('input swipe 500 1500 500 900 300')
+    await sleep(1_500)
+  }, 60_000)
+}
 
 await step('install', () => {
   const answer = adb('install', apk).trim().split('\n').pop()
@@ -252,6 +268,12 @@ if (page) {
     await page.run(() => [...document.querySelectorAll('[role=alertdialog] button')].pop().click())
     await page.until('the form closes', formClosed)
   })
+  await step('motrix:// link', async () => {
+    shell(`am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d motrix://plugins`)
+    await page.until('the plugins', () => location.hash.startsWith('#/plugins'))
+    await sleep(1_500)
+    shot('plugins')
+  })
   await step('dark theme of the phone', async () => {
     await page.run(() => window.motrixAndroid.receive('navigate', { path: '/downloads/all' }))
     shell('cmd uimode night yes')
@@ -275,6 +297,7 @@ if (page) {
     await until('access from other devices', () => /\b0+:490C .* 0A /.test(sockets()) && /\b0+:41A1 .* 0A /.test(sockets()))
     shot('phone-settings-lan')
     const address = await until('the address', () => /http:\/\/[\d.]+:18700/.exec(screen().map((node) => node.text).join('\n'))?.[0])
+    tap(screen().find((node) => /^(Start when the phone starts|اجرا هنگام روشن شدن گوشی)$/.test(node.text)))
     tap(lan)
     await until('no access', () => /0100007F:490C .* 0A /.test(sockets()) && !/\b0+:(490C|41A1) .* 0A /.test(sockets()))
     back()
@@ -292,6 +315,65 @@ await step('downloads continue in the background', async () => {
   shell('cmd statusbar collapse')
   await finished('slow.bin')
   await until('the phone may sleep again', () => !/PARTIAL_WAKE_LOCK\s+'motrix:downloads'/.test(shell('dumpsys power')), 10_000)
+})
+await step('buttons of the notification', async () => {
+  const { taskId } = await rpc('command', 'createTask', { type: 'http', uris: [`${web}/slower.bin`], saveDir: '/storage/emulated/0/Download/Motrix' })
+  const becomes = (status) => until(status, async () => (await rpc('query', 'getTaskDetail', taskId)).status === status, 20_000)
+  await becomes('downloading')
+  tap(await notificationButton(/^(Pause all|توقف همه)$/i))
+  await becomes('paused')
+  tap(await notificationButton(/^(Resume all|ادامهٔ همه)$/i))
+  await becomes('downloading')
+  // Asks first, because a download is running.
+  tap(await notificationButton(/^(quit|خروج)$/i))
+  const stay = await until('the question', () => screen().find((node) => /^(cancel|لغو)$/i.test(node.text)))
+  shot('quit-question')
+  tap(stay)
+  await notificationButton(/^(Pause all|توقف همه)$/i)
+  shell('cmd statusbar collapse')
+  expect(programs() >= 2, 'Motrix stopped')
+  await rpc('command', 'removeTask', { taskId, deleteWithFiles: true })
+})
+await step('opens a finished file and its folder in other apps', async () => {
+  await rpc('command', 'createTask', { type: 'http', uris: [`${web}/clip/video.mp4`], saveDir: '/storage/emulated/0/Download/Motrix' })
+  const { id } = await finished('video.mp4')
+  if (!page) return 'not tried without the page'
+  const apps = []
+  for (const command of ['openTaskFile', 'revealInFolder']) {
+    launch()
+    page = await until('the page', openPage)
+    // What the buttons "Open file" and "Open folder" in the page do.
+    const answer = await page.run(async (name, taskId) => {
+      const response = await fetch(`/rpc/command/${encodeURIComponent(`command:${name}`)}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ args: [{ taskId }] }),
+      })
+      return `${response.status} ${await response.text()}`
+    }, command, id)
+    expect(/^200/.test(answer) && !answer.includes('false'), `${command}: ${answer}`)
+    apps.push(await until('the other app', () => {
+      const name = /ResumedActivity[^\n]*? ([\w.]+)\/[\w.$]+/.exec(shell('dumpsys activity activities | grep ResumedActivity'))?.[1]
+      return name !== APP && name
+    }))
+    await sleep(1_500)
+    shot(command)
+  }
+  launch()
+  page = await until('the page', openPage)
+  return apps.join(', ')
+})
+await step('tracker lists and a plugin from the store', async () => {
+  const { totalFetched } = await rpc('command', 'syncTrackers')
+  expect(totalFetched > 0, 'no trackers')
+  const known = new Set((await rpc('query', 'listPlugins')).map((plugin) => plugin.id ?? plugin.manifest?.id))
+  const store = await rpc('query', 'listRegistryPlugins')
+  const wanted = store.find((plugin) => plugin.compatible && !known.has(plugin.id))
+  expect(wanted, `nothing to install among ${store.length} plugins`)
+  const staged = await rpc('command', 'installPlugin', { sourceType: 'registry', pluginId: wanted.id })
+  expect(staged.committed || staged.stagingId, JSON.stringify(staged))
+  if (!staged.committed) await rpc('command', 'confirmPluginInstall', { stagingId: staged.stagingId, grants: {} })
+  expect(JSON.stringify(await rpc('query', 'listPlugins')).includes(wanted.id), 'the plugin is not in the list')
+  await rpc('command', 'uninstallPlugin', { pluginId: wanted.id })
+  return `${totalFetched} trackers, ${store.length} plugins, ${wanted.id}`
 })
 await step('yt-dlp and FFmpeg install and save a video with its sound', async () => {
   for (const command of ['installYtdlp', 'installFfmpeg']) {
@@ -314,23 +396,32 @@ await step('yt-dlp and FFmpeg install and save a video with its sound', async ()
 })
 await step('quit from the notification', async () => {
   expect(programs() >= 2, `only ${programs()} programs were running`)
-  shell('cmd statusbar expand-notifications')
-  await sleep(1_500)
-  const quit = await until('the button', async () => {
-    const nodes = screen()
-    const found = nodes.find((node) => /^(quit|خروج)$/i.test(node.text))
-    if (found) return found
-    // The arrow belongs to the text that follows it. Below other notifications, the text may be out of sight.
-    const text = nodes.findIndex((node) => /^(No active downloads|دانلود فعالی نیست)$/.test(node.text))
-    const arrow = nodes.slice(0, Math.max(text, 0)).findLast(button('expand_button'))
-    if (arrow) tap(arrow)
-    else shell('input swipe 500 1500 500 900 300')
-    await sleep(1_500)
-  }, 60_000)
+  const quit = await notificationButton(/^(quit|خروج)$/i)
   shot('quit')
   tap(quit)
   await until('all programs end', () => programs() === 0, 20_000)
   shell('cmd statusbar collapse')
+})
+await step('starts and stops with the quick settings tile', async () => {
+  const tile = `${APP}/.MotrixTile`
+  shell(`cmd statusbar add-tile ${tile}`)
+  await sleep(2_000)
+  shell(`cmd statusbar click-tile ${tile}`)
+  await until('all programs start', () => programs() >= 2, 30_000)
+  await until('the engine', engineReady)
+  shell('cmd statusbar expand-settings')
+  await sleep(2_000)
+  shot('tile')
+  shell('cmd statusbar collapse')
+  shell(`cmd statusbar click-tile ${tile}`)
+  await until('all programs end', () => programs() === 0, 20_000)
+  shell(`cmd statusbar remove-tile ${tile}`)
+})
+await step('starts with the phone', async () => {
+  const boot = () => shell(`su 0 am broadcast -a android.intent.action.BOOT_COMPLETED -p ${APP}`)
+  if (!page) return 'without the page'
+  boot()
+  await until('all programs start', () => programs() >= 2, 30_000)
 })
 await step('closes itself in the background, and comes back', async () => {
   const open = async () => {
