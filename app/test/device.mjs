@@ -35,10 +35,11 @@ const screen = () =>
   [...shell('F=/data/local/tmp/screen.xml; rm -f $F; uiautomator dump $F > /dev/null 2>&1; cat $F 2> /dev/null || true').matchAll(/<node ([^>]*)>/g)].map(([, node]) =>
     Object.fromEntries([...node.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, key, value]) => [key, unescape(value)])))
 const words = (nodes) => nodes.filter((node) => node.text).map((node) => node.text).join(' | ')
-const tap = ({ bounds }) => {
+const middle = ({ bounds }) => {
   const [left, top, right, bottom] = bounds.match(/\d+/g).map(Number)
-  shell(`input tap ${(left + right) >> 1} ${(top + bottom) >> 1}`)
+  return { x: (left + right) >> 1, y: (top + bottom) >> 1 }
 }
+const tap = (node) => shell(`input tap ${middle(node).x} ${middle(node).y}`)
 const button = (id) => (node) => node['resource-id'].endsWith(`/${id}`) && node.enabled === 'true'
 const shot = (name) => {
   if (!shots) return
@@ -62,6 +63,7 @@ const step = async (name, run) => {
     try {
       shot(`failed-${name.replace(/\W+/g, '-')}`)
       console.log(`     on the screen: ${words(screen())}`)
+      if (shots) adb('pull', '/data/local/tmp/screen.xml', path.join(shots, `failed-${name.replace(/\W+/g, '-')}.xml`))
     } catch {}
     return false
   }
@@ -178,10 +180,11 @@ const notificationButton = async (label, near = /^(No active downloads|دانل�
     const nodes = screen()
     const found = nodes.find((node) => label.test(node.text))
     if (found) return found
-    // The arrow belongs to the text that follows it. Below other notifications, the text may be out of sight.
-    const text = nodes.findIndex((node) => near.test(node.text))
-    const arrow = nodes.slice(0, Math.max(text, 0)).findLast(button('expand_button'))
-    if (arrow) tap(arrow)
+    // The arrow is above the text or beside it, depending on the version. Below other notifications, the text may be out of sight.
+    const text = nodes.find((node) => near.test(node.text))
+    const distance = (arrow) => Math.abs(middle(arrow).y - middle(text).y)
+    const [arrow] = text ? nodes.filter(button('expand_button')).sort((a, b) => distance(a) - distance(b)) : []
+    if (arrow && arrow['content-desc'] !== 'Collapse') tap(arrow)
     else shell('input swipe 500 1500 500 900 300')
     await sleep(1_500)
   }, 60_000)
@@ -266,8 +269,8 @@ if (page) {
     await page.until('the file list', () => [...document.querySelectorAll('[role=dialog]')].some((e) => e.innerText.includes('hello.txt')))
     shot('torrent')
     back()
-    await page.until('the question', () => Boolean(document.querySelector('[role=alertdialog]')))
-    await page.run(() => [...document.querySelectorAll('[role=alertdialog] button')].pop().click())
+    await page.until('the question', () => Boolean(document.querySelector('[data-slot="dialog-footer"]')))
+    await page.run(() => document.querySelector('[data-slot="dialog-footer"]').lastElementChild.click())
     await page.until('the form closes', formClosed)
   })
   await step('motrix:// link', async () => {
@@ -326,8 +329,7 @@ await step('downloads continue in the background', async () => {
   shot('speed')
   shell('cmd statusbar collapse')
   await finished('slow.bin')
-  // Motrix hears every ten seconds that nothing is left to do.
-  await until('the phone may sleep again', () => !/PARTIAL_WAKE_LOCK\s+'motrix:downloads'/.test(shell('dumpsys power')), 20_000)
+  await until('the phone may sleep again', () => !/PARTIAL_WAKE_LOCK\s+'motrix:downloads'/.test(shell('dumpsys power')), 10_000)
 })
 await step('buttons of the notification', async () => {
   const { taskId } = await rpc('command', 'createTask', { type: 'http', uris: [`${web}/slower.bin`], connections: 1, saveDir: '/storage/emulated/0/Download/Motrix' })
