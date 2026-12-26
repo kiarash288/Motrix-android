@@ -126,10 +126,10 @@ const server = http.createServer(async (req, res) => {
   })
   if (req.method === 'HEAD') return res.end()
   if (!slow) return res.end(part)
-  // About 15 seconds, or two minutes.
+  // About 15 seconds, or a quarter of an hour in which the notification rarely changes.
   for (let i = 0; i < part.length && !res.destroyed; i += 1 << 17) {
     res.write(part.subarray(i, i + (1 << 17)))
-    await sleep(req.url.includes('slower') ? 2_500 : 300)
+    await sleep(req.url.includes('slower') ? 20_000 : 300)
   }
   res.end()
 })
@@ -174,10 +174,11 @@ const field = (text) => [...document.querySelectorAll('textarea, input')].some((
 const formClosed = () => !document.querySelector('[data-slot="add-task-form-footer"]')
 const back = () => shell('input keyevent KEYCODE_BACK')
 /** Opens the notifications and finds a button. Without a text to look for, in the one that stays while Motrix runs. */
-const notificationButton = async (label, near = /^(No active downloads|دانلود فعالی نیست|↓ .*|دریافت .*)$/) => {
-  shell('cmd statusbar expand-notifications')
-  await sleep(1_500)
-  return until(`the button ${label}`, async () => {
+const notificationButton = (label, near = /^(No active downloads|دانلود فعالی نیست|↓ .*|دریافت .*)$/) =>
+  until(`the button ${label}`, async () => {
+    // Again each time, because a swipe can also close them.
+    shell('cmd statusbar expand-notifications')
+    await sleep(1_500)
     const nodes = screen()
     const found = nodes.find((node) => label.test(node.text))
     if (found) return found
@@ -186,10 +187,9 @@ const notificationButton = async (label, near = /^(No active downloads|دانل�
     const distance = (arrow) => Math.abs(middle(arrow).y - middle(text).y)
     const [arrow] = text ? nodes.filter(button('expand_button')).sort((a, b) => distance(a) - distance(b)) : []
     if (arrow && arrow['content-desc'] !== 'Collapse') tap(arrow)
-    else shell('input swipe 500 1500 500 900 300')
+    else if (nodes.length) shell('input swipe 500 1500 500 900 300')
     await sleep(1_500)
-  }, 60_000)
-}
+  }, 90_000)
 
 await step('install', () => {
   const answer = adb('install', apk).trim().split('\n').pop()
@@ -380,7 +380,11 @@ await step('tracker lists and a plugin from the store', async () => {
   const { totalFetched } = await rpc('command', 'syncTrackers')
   expect(totalFetched > 0, 'no trackers')
   const known = new Set((await rpc('query', 'listPlugins')).map((plugin) => plugin.id ?? plugin.manifest?.id))
-  const store = await rpc('query', 'listRegistryPlugins')
+  const store = await until('the store', async () => {
+    const plugins = await rpc('query', 'listRegistryPlugins')
+    expect(plugins.length, JSON.stringify(await rpc('query', 'getRegistryStatus')))
+    return plugins
+  })
   const wanted = store.find((plugin) => plugin.compatible && !known.has(plugin.id))
   expect(wanted, `nothing to install among ${store.length} plugins`)
   const staged = await rpc('command', 'installPlugin', { sourceType: 'registry', pluginId: wanted.id })
@@ -450,6 +454,8 @@ await step('closes itself in the background, and comes back', async () => {
   return `${(await rpc('query', 'listTasks')).length} downloads in the list`
 })
 
+const slowNames = adb('logcat', '-d', '-v', 'time', '-s', 'MotrixDns:V').split('\n').filter((line) => line.includes('MotrixDns'))
+if (slowNames.length) console.log(`     names: ${slowNames.length} slow answers\n${slowNames.slice(0, 20).join('\n')}`)
 const crashes = adb('logcat', '-d', '-b', 'crash').split('\n').filter((line) => line.includes(APP))
 await step('no crashes', () => expect(crashes.length === 0, crashes.join('\n')))
 if (failed) showLogs()

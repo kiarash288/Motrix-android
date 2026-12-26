@@ -59,6 +59,8 @@ class MotrixService : Service() {
     private var askingToQuit = false
     private var lastStatus = 0L
     private var statusPending = false
+    /** What the notification of this service shows. */
+    private var shown: List<Any?> = emptyList()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -78,7 +80,7 @@ class MotrixService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(STATUS_ID, statusNotification())
+        startForeground(STATUS_ID, statusNotification().also(::looksNew))
         when (intent?.action) {
             ACTION_QUIT -> requestQuit()
             ACTION_KEEP_OPEN -> {
@@ -96,9 +98,9 @@ class MotrixService : Service() {
             }
             ACTION_PAUSE_ALL -> command("pauseAllTasks")
             ACTION_RESUME_ALL -> command("resumeAllTasks")
-            ACTION_RESTART -> if (supervisor != null) {
+            ACTION_RESTART -> process?.let {
                 restarting = true
-                process?.destroy()
+                stop(it)
             }
         }
         if (supervisor == null) {
@@ -131,12 +133,14 @@ class MotrixService : Service() {
     private fun quit() {
         if (stopping) return
         stopping = true
-        val running = process
-        if (running == null) finish()
-        else running.destroy()
-        // The server saves the session first; do not wait for ever.
+        process?.let(::stop) ?: finish()
+    }
+
+    /** The server saves the session first; do not wait for ever. */
+    private fun stop(server: Process) {
+        server.destroy()
         Thread {
-            if (running?.waitFor(12, TimeUnit.SECONDS) == false) running.destroyForcibly()
+            if (!server.waitFor(12, TimeUnit.SECONDS)) server.destroyForcibly()
         }.start()
     }
 
@@ -311,8 +315,18 @@ class MotrixService : Service() {
     private fun showStatus() {
         statusPending = false
         lastStatus = SystemClock.elapsedRealtime()
-        if (state is State.Ready) system<NotificationManager>().notify(STATUS_ID, statusNotification())
+        val next = statusNotification()
+        if (state is State.Ready && looksNew(next)) system<NotificationManager>().notify(STATUS_ID, next)
         MotrixTile.refresh(this)
+    }
+
+    /** Showing the same notification again would only cost power. */
+    private fun looksNew(next: Notification): Boolean {
+        val look = listOf(
+            next.extras.getCharSequence(Notification.EXTRA_TITLE), next.extras.getCharSequence(Notification.EXTRA_TEXT),
+            next.actions?.map { it.title }, closing?.opt("deadline"), system<NotificationManager>().areNotificationsEnabled(),
+        )
+        return (look != shown).also { shown = look }
     }
 
     @Suppress("WakelockTimeout")
@@ -428,7 +442,7 @@ class MotrixService : Service() {
         val quitAction = action(ACTION_QUIT, getString(R.string.quit))
         val stayAction = action(ACTION_KEEP_OPEN, getString(R.string.cancel))
         if (askingToQuit) {
-            return builder.setContentTitle(texts.get("quit.confirm.message_other", JSONObject().put("count", busyTasks())))
+            return builder.setContentTitle(texts.count("quit.confirm.message", busyTasks()))
                 .setContentText(texts.get("quit.confirm.detail"))
                 .addAction(quitAction).addAction(stayAction).build()
         }

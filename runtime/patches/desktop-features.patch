@@ -632,7 +632,7 @@ index 949d2d9..64d2686 100644
      : rejected('authority-mismatch')
  }
 diff --git a/src/server/index.ts b/src/server/index.ts
-index 82e6f52..7bac26d 100644
+index 82e6f52..86c5d4d 100644
 --- a/src/server/index.ts
 +++ b/src/server/index.ts
 @@ -126,6 +126,16 @@ import type { AppSettings } from '@shared/types/settings'
@@ -760,7 +760,19 @@ index 82e6f52..7bac26d 100644
      bridgeCommandHandlers: bridgeManager.bridgeCommandHandlers,
      bridgeQueryHandlers: bridgeManager.bridgeQueryHandlers,
      eventBus,
-@@ -1744,6 +1812,7 @@ async function main() {
+@@ -1599,7 +1667,11 @@ async function main() {
+   shutdownActions.closeIngress = async () => {
+     await nasClientGateway?.close()
+     pluginUploadStore.dispose()
++    // Browsers keep spare connections open that they have not used yet, and
++    // closing would wait for those without an end.
++    const cut = setTimeout(() => app.server.closeAllConnections(), 1_000)
+     await app.close()
++    clearTimeout(cut)
+   }
+   if (!shellAsyncWork.isAccepting()) {
+     pluginUploadStore.dispose()
+@@ -1744,6 +1816,7 @@ async function main() {
      if (settingsManager.getApp().checkForUpdatesOnLaunch) {
        runShellAsyncWork('automatic update check', () => updateService.check())
      }
@@ -768,7 +780,7 @@ index 82e6f52..7bac26d 100644
      runShellAsyncWork('tracker manager init', async () => {
        try {
          await trackerManager.init()
-@@ -2342,6 +2411,7 @@ async function main() {
+@@ -2342,6 +2415,7 @@ async function main() {
        startupExitCode = 1
      }
    )

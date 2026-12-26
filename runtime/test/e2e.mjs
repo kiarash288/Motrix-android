@@ -13,6 +13,7 @@ import dgram from 'node:dgram'
 import dns from 'node:dns/promises'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -347,9 +348,14 @@ try {
   check('run', false, error.message)
   console.log(fs.readFileSync(path.join(work, 'server.log'), 'utf8').split('\n').slice(-25).map((l) => l.slice(0, 700)).join('\n'))
 } finally {
+  // Browsers keep spare connections open that they have not used yet.
+  const spare = net.connect(PORT, '127.0.0.1')
+  await new Promise((resolve) => spare.on('connect', resolve).on('error', resolve))
+  await sleep(200)
+  const from = Date.now()
   server.stdin.end()
   const end = await Promise.race([exited, sleep(15000).then(() => null)])
-  check('server stops when the app goes away', end?.code === 0, JSON.stringify(end))
+  check('server stops when the app goes away', end?.code === 0, `${JSON.stringify(end)} ${Date.now() - from} ms`)
   if (!end) server.kill('SIGKILL')
   if (mount) spawnSync('fusermount3', ['-uz', shared])
   if (!process.exitCode) fs.rmSync(work, { recursive: true, force: true })
